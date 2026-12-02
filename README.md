@@ -436,5 +436,4 @@ docs/oulad_dataset_inspection.md
 
 ## Configuration
 All secrets come from `.env` (git-ignored). See `.env.example`.
-#   S t u d e n t - P e r f o r m a n c e - A d v i s o r - A g e n t i c - A I  
- 
+#
