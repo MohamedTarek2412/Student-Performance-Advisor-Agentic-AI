@@ -1,0 +1,47 @@
+{
+  "target": "G3",
+  "n_train": 316,
+  "n_test": 79,
+  "features": [
+    "age",
+    "Medu",
+    "Fedu",
+    "traveltime",
+    "studytime",
+    "failures",
+    "famrel",
+    "freetime",
+    "goout",
+    "Dalc",
+    "Walc",
+    "health",
+    "absences",
+    "G1",
+    "G2",
+    "schoolsup",
+    "famsup",
+    "paid",
+    "activities",
+    "higher",
+    "internet",
+    "romantic"
+  ],
+  "selected_model": "random_forest",
+  "results": {
+    "mean_baseline": {
+      "mae": 3.646,
+      "rmse": 4.55,
+      "r2": -0.01
+    },
+    "linear_regression": {
+      "mae": 1.42,
+      "rmse": 2.194,
+      "r2": 0.765
+    },
+    "random_forest": {
+      "mae": 1.102,
+      "rmse": 1.843,
+      "r2": 0.834
+    }
+  }
+}

@@ -1,0 +1,138 @@
+{
+  "target": {
+    "name": "Future Assessment Performance",
+    "definition": "Weighted mean (0-100) of the student's eligible FUTURE TMA/CMA scores: non-exam, non-banked assessments due after the prediction day. Not a final course grade.",
+    "scope": "Valid only for students who remain enrolled and keep submitting TMA/CMA assessments. It does not predict withdrawal or dropout."
+  },
+  "split": {
+    "strategy": "group split by id_student, shared by all scenarios",
+    "seed": 42,
+    "test_size": 0.2,
+    "n_students_total": 28785,
+    "n_students_train": 23028,
+    "n_students_test": 5757
+  },
+  "scenarios": {
+    "early": {
+      "prediction_day": 0,
+      "n_rows_train": 20300,
+      "n_rows_test": 5019,
+      "n_rows_total_eligible": 25319,
+      "n_students_train": 18487,
+      "n_students_test": 4613,
+      "target_mean_train": 71.15,
+      "target_std_train": 16.9,
+      "features": {
+        "numeric": [
+          "num_of_prev_attempts",
+          "studied_credits",
+          "date_registration",
+          "module_presentation_length",
+          "imd_ord",
+          "age_ord",
+          "edu_ord",
+          "presentation_year",
+          "active_days_prestart"
+        ],
+        "log": [
+          "clicks_prestart"
+        ],
+        "categorical": [
+          "code_module",
+          "term",
+          "gender",
+          "region",
+          "disability"
+        ]
+      },
+      "selected_model": "random_forest",
+      "results": {
+        "mean_baseline": {
+          "mae": 13.148,
+          "rmse": 16.85,
+          "r2": -0.0
+        },
+        "linear_regression": {
+          "mae": 11.776,
+          "rmse": 15.424,
+          "r2": 0.162
+        },
+        "random_forest": {
+          "mae": 11.691,
+          "rmse": 15.319,
+          "r2": 0.173
+        }
+      }
+    },
+    "midterm": {
+      "prediction_day": 100,
+      "n_rows_train": 16122,
+      "n_rows_test": 4026,
+      "n_rows_total_eligible": 20148,
+      "n_students_train": 15061,
+      "n_students_test": 3767,
+      "target_mean_train": 71.84,
+      "target_std_train": 17.37,
+      "features": {
+        "numeric": [
+          "num_of_prev_attempts",
+          "studied_credits",
+          "date_registration",
+          "module_presentation_length",
+          "imd_ord",
+          "age_ord",
+          "edu_ord",
+          "presentation_year",
+          "active_days_prestart",
+          "active_days",
+          "n_due",
+          "n_submitted",
+          "submit_rate",
+          "score_mean",
+          "score_wmean",
+          "score_last",
+          "score_min",
+          "mean_days_early"
+        ],
+        "log": [
+          "clicks_prestart",
+          "clicks_total",
+          "clicks_last28",
+          "clicks_forumng",
+          "clicks_oucontent",
+          "clicks_resource",
+          "clicks_subpage",
+          "clicks_url",
+          "clicks_quiz",
+          "clicks_homepage",
+          "clicks_other"
+        ],
+        "categorical": [
+          "code_module",
+          "term",
+          "gender",
+          "region",
+          "disability"
+        ]
+      },
+      "selected_model": "random_forest",
+      "results": {
+        "mean_baseline": {
+          "mae": 13.732,
+          "rmse": 17.246,
+          "r2": -0.0
+        },
+        "linear_regression": {
+          "mae": 9.006,
+          "rmse": 12.18,
+          "r2": 0.501
+        },
+        "random_forest": {
+          "mae": 8.672,
+          "rmse": 11.819,
+          "r2": 0.53
+        }
+      }
+    }
+  }
+}

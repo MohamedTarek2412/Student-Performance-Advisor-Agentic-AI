@@ -1,0 +1,43 @@
+services:
+  neo4j:
+    image: neo4j:5
+    container_name: spa-neo4j
+    ports:
+      - "7474:7474"
+      - "7687:7687"
+    environment:
+      NEO4J_AUTH: ${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:?set NEO4J_PASSWORD in .env}
+    volumes:
+      - neo4j_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:7474 || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # Optional local LLM (Ollama, CPU is fine; no GPU settings). It sits behind a profile, so a plain
+  # `docker compose up -d` does NOT start it (saves RAM); start it with `docker compose up -d ollama`.
+  # The model is NOT downloaded at startup: pull it once with
+  #   docker exec -it student-advisor-ollama ollama pull qwen2.5:3b
+  ollama:
+    image: ollama/ollama
+    container_name: student-advisor-ollama
+    profiles: ["ollama"]
+    ports:
+      - "11434:11434"
+    environment:
+      OLLAMA_MAX_LOADED_MODELS: "1"   # never keep two models in memory
+      OLLAMA_NUM_PARALLEL: "1"        # one request at a time: smaller memory footprint
+      OLLAMA_KEEP_ALIVE: "5m"         # unload the model from RAM after 5 idle minutes
+    volumes:
+      - ollama_data:/root/.ollama     # downloaded models survive container removal
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 10s
+      retries: 6
+      start_period: 10s
+
+volumes:
+  neo4j_data:
+  ollama_data:

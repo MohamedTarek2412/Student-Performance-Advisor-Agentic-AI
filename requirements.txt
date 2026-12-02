@@ -1,0 +1,24 @@
+# Direct dependencies, pinned to the versions the project was built and tested with (Python 3.11).
+# Install:  python -m pip install -r requirements.txt
+# requirements-lock.txt is the full `pip freeze` (including transitive packages) of the tested environment.
+langgraph==1.2.25
+langchain==1.5.2
+langchain-core==1.8.5
+langchain-anthropic==1.7.13
+langchain-google-genai==4.5.4
+langchain-ollama==1.2.0
+scikit-learn==1.9.1
+pandas==3.1.2
+numpy==2.4.6
+joblib==1.6.0
+chromadb==1.5.9
+neo4j==6.4.1
+sentence-transformers==6.3.0
+huggingface-hub==2.5.0
+streamlit==1.68.0
+python-dotenv==1.2.4
+pypdf==7.2.0
+pydantic==2.14.4
+httpx==0.29.0
+pyyaml==6.0.4
+pytest==9.2.0

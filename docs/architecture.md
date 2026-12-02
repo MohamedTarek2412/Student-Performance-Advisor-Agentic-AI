@@ -1,0 +1,146 @@
+# Architecture - Student Performance Advisor
+
+Diagrams use [Mermaid](https://mermaid.js.org) (rendered by GitHub, VS Code and most Markdown viewers). They describe the code as implemented; file names are given so each box can be checked.
+
+## 1. System overview
+
+```mermaid
+flowchart TB
+    student([Student])
+    subgraph ui["User interfaces"]
+        app["app.py - Streamlit chat<br/>(src/ui/logic.py: state, submit protocol,<br/>result and error presentation)"]
+        cli["scripts/chat_agent.py - CLI<br/>(src/agent/cli.py)"]
+    end
+    subgraph agent["LangGraph agent - src/agent/"]
+        graph["AdvisorAgent / StateGraph<br/>(graph.py, state.py)"]
+        llm["LLM via LangChain: Ollama (default, local),<br/>Anthropic or Gemini (optional)<br/>(llm.py, prompts.py)<br/>provider set by LLM_PROVIDER"]
+        adapters["Tool adapters + argument schemas<br/>(tools.py)"]
+        final["Evidence and caveat assembly<br/>(final.py)"]
+        log[("logs/agent_runs.jsonl<br/>structured execution log")]
+    end
+    subgraph tools["Independent tools - src/tools/ (no LangGraph dependency)"]
+        ml["ML regression<br/>oulad_ml_tool.py + oulad_data.py"]
+        rag["ChromaDB RAG<br/>rag_tool.py + rag_loader.py"]
+        kg["Neo4j knowledge graph<br/>graph_tool.py"]
+    end
+    subgraph stores["Storage"]
+        models[("models/<br/>oulad_early.joblib<br/>oulad_midterm.joblib<br/>oulad_metrics.json")]
+        chroma[("chroma_db/<br/>collection educational_docs")]
+        neo[("Neo4j container<br/>docker-compose.yml<br/>namespace edu_sample")]
+        oll[("Ollama container (optional profile)<br/>docker-compose.yml, volume ollama_data<br/>model qwen2.5:3b, port 11434")]
+    end
+    llm -. "HTTP, local" .-> oll
+    data1["data/raw/oulad/ (OULAD CSVs)"] -. "scripts/train_oulad_model.py" .-> models
+    data2["data/docs/ (sample documents)"] -. "scripts/ingest_docs.py" .-> chroma
+    data3["data/graph/sample_graph.cypher"] -. "scripts/seed_graph.py" .-> neo
+
+    student --> app
+    student --> cli
+    app --> graph
+    cli --> graph
+    graph <--> llm
+    graph --> adapters
+    adapters --> ml
+    adapters --> rag
+    adapters --> kg
+    graph --> final
+    graph --> log
+    ml --> models
+    rag --> chroma
+    kg --> neo
+```
+
+All three tools return the same envelope `{status: "ok" | "error", data, error}` (`src/schemas.py`) and are tested on their own (`tests/test_oulad_*.py`, `tests/test_rag_*.py`, `tests/test_graph_tool.py`) before and independently of the agent. The agent never reimplements them: `src/agent/tools.py` validates the LLM's arguments and calls them unchanged.
+
+## 2. Agent workflow (LangGraph)
+
+```mermaid
+flowchart TD
+    S([START]) --> D["decide<br/>LLM chooses: tools / ask / answer<br/>iteration = iteration + 1"]
+    D -- "call_tools" --> X["execute_tools<br/>run each selected tool,<br/>feed results back as ToolMessages"]
+    D -- "ask_user" --> C["clarify<br/>store question, status = needs_clarification"]
+    D -- "final_answer" --> F["finalize<br/>draft answer + Evidence + Notes"]
+    D -- "limit_reached<br/>(blocked, no LLM call)" --> F
+    D -- "llm_error" --> E([END: status = error])
+    X -- "iteration < 5" --> D
+    X -- "iteration = 5" --> F
+    C --> E2([END: wait for the student])
+    F --> E3([END: completed or limit_reached])
+```
+
+**Nodes** (`src/agent/graph.py`, class `AgentRuntime`)
+
+| Node | Calls the LLM? | Does |
+|---|---|---|
+| `decide` | yes (tools bound) | Increments `iteration`, asks the model for a decision, parses tool calls (at most 4 per decision; `ask_user` is ignored if tools are also requested), logs the decision. Refuses to run once `iteration >= max_iterations`. |
+| `execute_tools` | no | Validates arguments, blocks invented prediction inputs, runs the adapters, never raises (errors become `{status:"error"}` results), appends a `ToolMessage` for every call, logs each call. |
+| `clarify` | no | Ends the run with the question; every `ask_user` call still gets a tool result so the message history stays valid. |
+| `finalize` | only to compose a forced answer | Uses the model's draft answer, or composes one (no tools bound) when the limit was hit or the draft was empty; always appends code-built **Evidence** and **Notes**. |
+
+**State** (`src/agent/state.py`, `AgentState`, a `TypedDict`): `run_id`, `user_request`, `messages`, `iteration`, `max_iterations`, `selected_action`, `pending_tool_calls`, `ignored_calls`, `tool_results` (full envelopes), `clarification`, `draft_answer`, `final_response`, `status` (`running | needs_clarification | completed | limit_reached | error`), `execution_log`, `errors`.
+
+## 3. The five-decision limit
+
+```mermaid
+sequenceDiagram
+    participant U as Student
+    participant A as decide (LLM)
+    participant T as execute_tools
+    participant F as finalize
+    U->>A: question (iteration 0 -> 1)
+    A->>T: decision 1 selects tools
+    T->>A: results (iteration 1 < 5)
+    Note over A,T: decisions 2, 3, 4 repeat the same way
+    A->>T: decision 5 selects tools (these still run)
+    T->>F: iteration = 5, so the router skips decide
+    F->>U: forced grounded answer (no tools, "may be incomplete" note)
+```
+
+- `iteration` counts **decisions**, not tool calls; one decision may select several tools.
+- The router sends `execute_tools` to `finalize` when `iteration >= 5`; `decide` also refuses to run past the limit, so a sixth decision is impossible (`tests/test_agent.py::test_exactly_five_decisions_then_a_forced_grounded_answer`, `::test_sixth_decision_is_blocked_at_node_level`).
+- Ending early is normal: a `final_answer` (or `ask_user`) decision leaves the loop at any iteration.
+- A clarification ends the run. The student's reply resumes the **same** request with `iteration` carried over, so questions cannot loop; a reply that arrives when `iteration` is already 5 goes straight to the forced answer (`::test_clarification_cannot_loop_forever`).
+
+## 4. Grounding of final answers
+
+```mermaid
+flowchart LR
+    r["tool_results<br/>(full envelopes in state)"] --> ev["Evidence (from tools)<br/>sources, graph paths, prediction value"]
+    r --> notes["Notes<br/>prediction scope, sample-content notices,<br/>failed tools, limit reached"]
+    m["model-written explanation"] --> out["final_response"]
+    ev --> out
+    notes --> out
+```
+
+The model writes the explanation; **code** appends Evidence and Notes from the real results (`src/agent/final.py`), so sources, relationships and predictions in those sections cannot be invented. Prediction arguments that cannot come from the student's own messages are blocked before the ML tool runs (`src/agent/tools.py::ungrounded_ml_args`).
+
+## 5. Streamlit interaction
+
+```mermaid
+sequenceDiagram
+    participant U as Student
+    participant P as app.py (rerun 1)
+    participant Q as app.py (rerun 2)
+    participant L as src/ui/logic.py
+    participant G as AdvisorAgent
+    U->>P: types a message (or clicks an example)
+    P->>L: queue_user_message (ignored if one is pending)
+    P->>P: st.rerun() with input and buttons disabled
+    Q->>L: process_pending
+    L->>G: agent.ask(text) - resumes a pending clarification by itself
+    G-->>L: AgentResult
+    L-->>Q: reply stored in session_state before anything else
+    Q->>U: re-render: answer, warnings, Execution details
+```
+
+## 6. Storage and generated artifacts
+
+| Artifact | Location | Built by | In git? |
+|---|---|---|---|
+| ML models + metrics | `models/` | `scripts/train_oulad_model.py` | yes (3 MB) |
+| OULAD dataset | `data/raw/oulad/` | manual download (see README) | no (450 MB) |
+| Click-log cache | `data/processed/` | first training run | no |
+| Vector database | `chroma_db/` | `scripts/ingest_docs.py` | no (rebuildable) |
+| Graph data | Neo4j volume `neo4j_data` | `scripts/seed_graph.py` | no (seed script is) |
+| Execution log | `logs/agent_runs.jsonl` | the agent at run time | no |
+| Test logs | `logs/test_runs/` | pytest runs | yes |

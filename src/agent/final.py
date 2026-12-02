@@ -1,0 +1,122 @@
+"""Deterministic grounding of the final response.
+
+The model writes the explanation; this module appends two sections built ONLY from the actual
+tool results, so they cannot be invented or forgotten by the model:
+
+  Evidence (from tools)  retrieved sources, graph relationships, the prediction value
+  Notes                  mandatory caveats (prediction scope, sample content), tool failures,
+                         and, when the decision limit was hit, what is unresolved
+"""
+from __future__ import annotations
+
+from typing import Any
+
+from src.agent.state import AgentState
+from src.agent.tools import GRAPH_TOOL, ML_TOOL, RAG_TOOL
+
+PREDICTION_SCOPE = ("This is an estimate of Future Assessment Performance (the weighted mean of future TMA/CMA "
+                    "scores, 0-100), not a final course grade, and it does not predict withdrawal or dropout.")
+SAMPLE_GRAPH = "The knowledge graph is sample demonstration content, not an authoritative curriculum."
+SAMPLE_DOCS = "The knowledge-base documents are sample demonstration content, not authoritative academic sources."
+MAX_EVIDENCE = 8
+
+
+def _ok(rec: dict[str, Any]) -> bool:
+    return rec["result"]["status"] == "ok"
+
+
+def _graph_line(rec: dict[str, Any]) -> str | None:
+    d = rec["result"]["data"] or {}
+    qt = rec["args"].get("query_type")
+    topic = (d.get("topic") or {}).get("name") or rec["args"].get("name")
+    if qt == "prerequisites":
+        rows = d.get("prerequisites", [])
+        body = "; ".join(f"{r['name']} (distance {r['distance']}, path: {' -> '.join(r['path'])})" for r in rows[:5])
+        return f"Graph, prerequisites of {topic}: " + (body or "none found within depth %s" % d.get("max_depth"))
+    if qt == "dependents":
+        rows = d.get("dependents", [])
+        body = "; ".join(f"{r['name']} (distance {r['distance']})" for r in rows[:6])
+        return f"Graph, topics that depend on {topic}: " + (body or "none found")
+    if qt == "related":
+        rows = d.get("related", [])
+        body = "; ".join(f"{r['name']} [{r['relationship']}]" for r in rows[:6])
+        return f"Graph, topics related to {topic}: " + (body or "none found")
+    if qt == "resources":
+        rows = d.get("resources", [])
+        body = "; ".join(f"{r['name']} ({r['type']}, {r['level']}, rank {r['rank']})" for r in rows[:5])
+        return f"Graph, resources recommended for {topic}: " + (body or "none found")
+    if qt == "topics_covered":
+        sc = d.get("scope", {})
+        names = ", ".join(t["name"] for t in d.get("topics", [])[:8])
+        return f"Graph, {sc.get('type', 'scope')} {sc.get('name')} covers {d.get('n_results', 0)} topics: {names}"
+    if qt == "search":
+        body = "; ".join(f"{r['label']}: {r['name']}" for r in d.get("results", [])[:6])
+        return f"Graph search '{d.get('query')}': " + (body or "no matches")
+    if qt == "schema":
+        return f"Graph schema: {d.get('total_nodes')} nodes, {d.get('total_relationships')} relationships"
+    return None
+
+
+def evidence_lines(results: list[dict[str, Any]]) -> list[str]:
+    lines: list[str] = []
+    seen: set[str] = set()
+    for rec in results:
+        if not _ok(rec):
+            continue
+        d = rec["result"]["data"] or {}
+        if rec["tool"] == RAG_TOOL:
+            for r in d.get("results", []):
+                cid = r.get("chunk_id")
+                if cid in seen or len(seen) >= MAX_EVIDENCE:
+                    continue
+                seen.add(cid)
+                page = f", page {r['page']}" if r.get("page") is not None else ""
+                title = f" - {r['title']}" if r.get("title") else ""
+                lines.append(f"Document: {r['source']}{page}{title} (passage {cid}, similarity {r['similarity']})")
+        elif rec["tool"] == GRAPH_TOOL:
+            line = _graph_line(rec)
+            if line:
+                lines.append(line)
+        elif rec["tool"] == ML_TOOL:
+            lines.append(f"Prediction ({d['scenario']} scenario, day {d['prediction_day']}): "
+                         f"{d['predicted_future_assessment_performance']} / 100 - an estimate, not an actual result")
+    return lines
+
+
+def note_lines(state: AgentState, limit_reached: bool) -> list[str]:
+    results = state.get("tool_results", [])
+    notes: list[str] = []
+    ml_ok = [r for r in results if r["tool"] == ML_TOOL and _ok(r)]
+    if ml_ok:
+        d = ml_ok[-1]["result"]["data"]
+        notes.append(PREDICTION_SCOPE)
+        notes.append(d.get("confidence_note", ""))
+        notes += [f"Warning: {w}" for w in d.get("warnings", [])]
+    if any(r["tool"] == GRAPH_TOOL and _ok(r) for r in results):
+        notes.append(SAMPLE_GRAPH)
+    if any(r["tool"] == RAG_TOOL and _ok(r) for r in results):
+        notes.append(SAMPLE_DOCS)
+    for idx, r in enumerate(results):
+        if not _ok(r):
+            label = {ML_TOOL: "Prediction", RAG_TOOL: "Document search", GRAPH_TOOL: "Knowledge-graph query"}.get(r["tool"], r["tool"])
+            retried = any(_ok(later) and later["tool"] == r["tool"] for later in results[idx + 1:])
+            tail = "a later call to the same tool succeeded." if retried else "no result from it was used."
+            notes.append(f"{label} failed ({r['result']['error']}); {tail}")
+    if limit_reached:
+        n = state.get("max_iterations")
+        notes.append(f"The limit of {n} agent decisions was reached, so this answer may be incomplete.")
+        if state.get("clarification"):
+            notes.append(f"Unresolved: the agent was still waiting for an answer to: \"{state['clarification']}\"")
+    return [n for n in notes if n]
+
+
+def assemble_final(answer: str, state: AgentState, limit_reached: bool = False) -> str:
+    body = answer.strip() or "I could not produce a written summary; the tool results are listed below."
+    parts = [body]
+    ev = evidence_lines(state.get("tool_results", []))
+    if ev:
+        parts.append("Evidence (from tools):\n" + "\n".join(f"- {line}" for line in ev))
+    notes = note_lines(state, limit_reached)
+    if notes:
+        parts.append("Notes:\n" + "\n".join(f"- {n}" for n in notes))
+    return "\n\n".join(parts)
