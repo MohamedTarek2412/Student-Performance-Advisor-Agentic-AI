@@ -5,13 +5,20 @@ tool results, so they cannot be invented or forgotten by the model:
 
   Evidence (from tools)  retrieved sources, graph relationships, the prediction value
   Notes                  mandatory caveats (prediction scope, sample content), tool failures,
-                         and, when the decision limit was hit, what is unresolved
+                         grounding warnings, and, when the decision limit was hit, what is unresolved
+
+Grounding checks (no extra model call): the model's own wording is never treated as evidence. A note
+says so, flags a predicted value or a document name in the wording that no successful tool result
+contains, and says plainly when no tool result backs the answer at all.
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
-from src.agent.state import AgentState
+from langchain_core.messages import HumanMessage
+
+from src.agent.state import AgentState, message_text
 from src.agent.tools import GRAPH_TOOL, ML_TOOL, RAG_TOOL
 
 PREDICTION_SCOPE = ("This is an estimate of Future Assessment Performance (the weighted mean of future TMA/CMA "
@@ -19,6 +26,12 @@ PREDICTION_SCOPE = ("This is an estimate of Future Assessment Performance (the w
 SAMPLE_GRAPH = "The knowledge graph is sample demonstration content, not an authoritative curriculum."
 SAMPLE_DOCS = "The knowledge-base documents are sample demonstration content, not authoritative academic sources."
 MAX_EVIDENCE = 8
+NO_EVIDENCE = ("No tool returned a usable result, so nothing in this answer is backed by tool evidence; "
+               "treat it as general information only.")
+WORDING_NOTE = ("Only the Evidence section comes directly from tool results; the rest of the answer is the "
+                "assistant's own wording, and any general advice in it is not a retrieved finding.")
+_OUT_OF_100 = re.compile(r"(\d{1,3}(?:\.\d+)?)\s*(?:/|out of)\s*100\b", re.IGNORECASE)
+_DOC_NAME = re.compile(r"\b([A-Za-z0-9_\-]+\.(?:md|txt|pdf))\b", re.IGNORECASE)
 
 
 def _ok(rec: dict[str, Any]) -> bool:
@@ -83,7 +96,30 @@ def evidence_lines(results: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
-def note_lines(state: AgentState, limit_reached: bool) -> list[str]:
+def unsupported_claims(answer: str, state: AgentState) -> list[str]:
+    """Warnings for specifics in the model's wording that no successful tool result (or student message) contains."""
+    results = [r for r in state.get("tool_results", []) if _ok(r)]
+    student = " ".join(message_text(m.content) for m in state.get("messages", [])
+                       if isinstance(m, HumanMessage) and not m.additional_kwargs.get("agent_note"))
+    out: list[str] = []
+    predicted = [r["result"]["data"]["predicted_future_assessment_performance"] for r in results if r["tool"] == ML_TOOL]
+    said_by_student = {float(x) for x in _OUT_OF_100.findall(student)}
+    for raw in dict.fromkeys(_OUT_OF_100.findall(answer)):
+        value = float(raw)
+        if value in said_by_student or any(abs(value - p) < 0.06 for p in predicted):
+            continue
+        out.append(f"The wording mentions a score of {raw} out of 100 that no prediction result contains; "
+                   "rely only on the Evidence section for predicted values.")
+    sources = {str(x.get("source", "")).lower() for r in results if r["tool"] == RAG_TOOL
+               for x in (r["result"]["data"] or {}).get("results", [])}
+    for name in dict.fromkeys(_DOC_NAME.findall(answer)):
+        if name.lower() not in sources:
+            out.append("The wording names a document that no search returned; it is not a verified source "
+                       "(only the documents listed under Evidence were retrieved).")
+    return out
+
+
+def note_lines(state: AgentState, limit_reached: bool, answer: str = "") -> list[str]:
     results = state.get("tool_results", [])
     notes: list[str] = []
     ml_ok = [r for r in results if r["tool"] == ML_TOOL and _ok(r)]
@@ -102,6 +138,11 @@ def note_lines(state: AgentState, limit_reached: bool) -> list[str]:
             retried = any(_ok(later) and later["tool"] == r["tool"] for later in results[idx + 1:])
             tail = "a later call to the same tool succeeded." if retried else "no result from it was used."
             notes.append(f"{label} failed ({r['result']['error']}); {tail}")
+    if results and not any(_ok(r) for r in results):
+        notes.append(NO_EVIDENCE)
+    elif results:
+        notes.append(WORDING_NOTE)
+    notes += unsupported_claims(answer, state) if answer else []
     if limit_reached:
         n = state.get("max_iterations")
         notes.append(f"The limit of {n} agent decisions was reached, so this answer may be incomplete.")
@@ -116,7 +157,7 @@ def assemble_final(answer: str, state: AgentState, limit_reached: bool = False) 
     ev = evidence_lines(state.get("tool_results", []))
     if ev:
         parts.append("Evidence (from tools):\n" + "\n".join(f"- {line}" for line in ev))
-    notes = note_lines(state, limit_reached)
+    notes = note_lines(state, limit_reached, answer)
     if notes:
         parts.append("Notes:\n" + "\n".join(f"- {n}" for n in notes))
     return "\n\n".join(parts)

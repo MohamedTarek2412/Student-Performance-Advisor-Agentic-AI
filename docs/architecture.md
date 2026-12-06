@@ -57,27 +57,37 @@ All three tools return the same envelope `{status: "ok" | "error", data, error}`
 ```mermaid
 flowchart TD
     S([START]) --> D["decide<br/>LLM chooses: tools / ask / answer<br/>iteration = iteration + 1"]
-    D -- "call_tools" --> X["execute_tools<br/>run each selected tool,<br/>feed results back as ToolMessages"]
-    D -- "ask_user" --> C["clarify<br/>store question, status = needs_clarification"]
+    D -- "call_tools" --> X["execute_tools<br/>validate arguments, run each selected tool,<br/>feed structured results back as ToolMessages"]
+    D -- "ask_user, or a prose question<br/>(fallback, see below)" --> C["clarify<br/>store question, status = needs_clarification"]
     D -- "final_answer" --> F["finalize<br/>draft answer + Evidence + Notes"]
+    D -- "retry<br/>(prose after a failed call,<br/>retry_count &lt; 2 and iteration &lt; 5)" --> D
     D -- "limit_reached<br/>(blocked, no LLM call)" --> F
     D -- "llm_error" --> E([END: status = error])
-    X -- "iteration < 5" --> D
+    X -- "iteration &lt; 5" --> D
     X -- "iteration = 5" --> F
     C --> E2([END: wait for the student])
+    E2 -. "student's reply: same run_id,<br/>iteration and retry_count carried over" .-> D
     F --> E3([END: completed or limit_reached])
 ```
+
+The conditional edges are `route_after_decide` (from `decide`) and `route_after_tools` (from `execute_tools`) in `graph.py`; `clarify` and `finalize` go straight to END. The dotted edge is not a graph edge: `AdvisorAgent.ask()` starts the graph again with the saved state when the student answers a pending question.
 
 **Nodes** (`src/agent/graph.py`, class `AgentRuntime`)
 
 | Node | Calls the LLM? | Does |
 |---|---|---|
-| `decide` | yes (tools bound) | Increments `iteration`, asks the model for a decision, parses tool calls (at most 4 per decision; `ask_user` is ignored if tools are also requested), logs the decision. Refuses to run once `iteration >= max_iterations`. |
-| `execute_tools` | no | Validates arguments, blocks invented prediction inputs, runs the adapters, never raises (errors become `{status:"error"}` results), appends a `ToolMessage` for every call, logs each call. |
+| `decide` | yes (tools bound) | Increments `iteration`, asks the model for a decision, parses tool calls (at most 4 per decision; `ask_user` is ignored if tools are also requested), logs the decision. Chooses one of five outcomes: call tools, ask the student, final answer, **retry**, or (never calling the model) limit blocked. Refuses to run once `iteration >= max_iterations`. |
+| `execute_tools` | no | Validates arguments (a bad call returns a structured `invalid_arguments` error with the missing/invalid/unknown fields and a valid example, and the tool never runs), blocks invented prediction inputs (grounded only in the student's own messages, never in agent notes), runs the adapters, never raises (errors become `{status:"error"}` results), appends a `ToolMessage` for every call, logs each call. |
 | `clarify` | no | Ends the run with the question; every `ask_user` call still gets a tool result so the message history stays valid. |
 | `finalize` | only to compose a forced answer | Uses the model's draft answer, or composes one (no tools bound) when the limit was hit or the draft was empty; always appends code-built **Evidence** and **Notes**. |
 
-**State** (`src/agent/state.py`, `AgentState`, a `TypedDict`): `run_id`, `user_request`, `messages`, `iteration`, `max_iterations`, `selected_action`, `pending_tool_calls`, `ignored_calls`, `tool_results` (full envelopes), `clarification`, `draft_answer`, `final_response`, `status` (`running | needs_clarification | completed | limit_reached | error`), `execution_log`, `errors`.
+**State** (`src/agent/state.py`, `AgentState`, a `TypedDict`): `run_id`, `user_request`, `messages`, `iteration`, `max_iterations`, `selected_action`, `pending_tool_calls`, `ignored_calls`, `tool_results` (full envelopes), `clarification`, `draft_answer`, **`retry_count`** (nudges used, maximum 2), `final_response`, `status` (`running | needs_clarification | completed | limit_reached | error`), `execution_log`, `errors`.
+
+**Retry self-loop.** If the model answers in prose right after a failed tool call that it could fix (`invalid_arguments`, `unknown_tool`, a bad `top_k`, ...) or that needs the student (`missing_fields`, `ungrounded_arguments`), `decide` appends a short note (marked `agent_note`, never treated as the student's words or as evidence), sets `selected_action = retry`, increments `retry_count` and the router sends the run back to `decide`. At most `MAX_TOOL_RETRIES = 2` nudges per request, none at decision 5, and never for infrastructure errors or "not found" results (`_retry_note`, `route_after_decide`).
+
+**Prose-clarification fallback.** A small model often asks for missing information in plain text instead of calling `ask_user`. For a prediction request that names no presentation, before any tool has run, a prose reply that is a question or asks for information is accepted as the clarification (`_is_prose_clarification`): the run goes to `clarify` exactly as if `ask_user` had been called. Other prose, such as greetings or explanations, stays a normal final answer.
+
+**Same-run resumption.** After `clarify` the run ends with status `needs_clarification`. The student's reply is appended to the same state (`AdvisorAgent.ask`), so `run_id`, `iteration`, `retry_count` and `tool_results` carry over: a clarification cannot reset the five-decision budget.
 
 ## 3. The five-decision limit
 
@@ -96,7 +106,8 @@ sequenceDiagram
     F->>U: forced grounded answer (no tools, "may be incomplete" note)
 ```
 
-- `iteration` counts **decisions**, not tool calls; one decision may select several tools.
+- `iteration` counts **decisions**, not tool calls; one decision may select several tools. A decision is one call of the model inside `decide`, whatever it returns (tools, a question, an answer, or a prose reply that triggers a retry).
+- **Retries consume the same budget.** A retry is not a free extra step: the prose reply that triggers it is one decision and the corrected call is the next one, so a request with two retries still ends after at most five decisions (`tests/test_agent_reliability.py::test_retries_are_limited_and_the_five_decision_cap_still_holds`).
 - The router sends `execute_tools` to `finalize` when `iteration >= 5`; `decide` also refuses to run past the limit, so a sixth decision is impossible (`tests/test_agent.py::test_exactly_five_decisions_then_a_forced_grounded_answer`, `::test_sixth_decision_is_blocked_at_node_level`).
 - Ending early is normal: a `final_answer` (or `ask_user`) decision leaves the loop at any iteration.
 - A clarification ends the run. The student's reply resumes the **same** request with `iteration` carried over, so questions cannot loop; a reply that arrives when `iteration` is already 5 goes straight to the forced answer (`::test_clarification_cannot_loop_forever`).
@@ -105,14 +116,25 @@ sequenceDiagram
 
 ```mermaid
 flowchart LR
-    r["tool_results<br/>(full envelopes in state)"] --> ev["Evidence (from tools)<br/>sources, graph paths, prediction value"]
-    r --> notes["Notes<br/>prediction scope, sample-content notices,<br/>failed tools, limit reached"]
-    m["model-written explanation"] --> out["final_response"]
+    r["tool_results<br/>(full envelopes in state)"] --> ok{"status = ok?"}
+    ok -- "yes" --> ev["Evidence (from tools)<br/>sources, graph paths, prediction value"]
+    ok -- "no" --> fail["Notes: failed tool + error code<br/>(never evidence)"]
+    r --> notes["Notes<br/>prediction scope, sample-content notices,<br/>wording label, limit reached"]
+    m["model-written wording"] --> chk["unsupported_claims<br/>score or document name<br/>that no ok result contains"]
+    r --> chk
+    chk --> notes
+    m --> out["final_response"]
     ev --> out
+    fail --> out
     notes --> out
 ```
 
-The model writes the explanation; **code** appends Evidence and Notes from the real results (`src/agent/final.py`), so sources, relationships and predictions in those sections cannot be invented. Prediction arguments that cannot come from the student's own messages are blocked before the ML tool runs (`src/agent/tools.py::ungrounded_ml_args`).
+The model writes the wording; **code** appends Evidence and Notes from the real results (`src/agent/final.py`):
+- Only results with `status = ok` become Evidence; failed calls appear in Notes only, with their error code, and Notes say whether a later call of the same tool succeeded.
+- When tools ran but none succeeded, Notes say that nothing in the answer is backed by tool evidence. When some succeeded, Notes say that only the Evidence section comes from tools and the rest is the assistant's wording (general advice is not a retrieved finding). A conversation without tools gets no such notes.
+- `unsupported_claims` flags a "N out of 100" value that no successful prediction contains (and that the student did not state) and a document file name that no successful search returned. The check is a heuristic on the wording, not a proof of correctness.
+- The prompt asks the model to start advice that no tool returned with "General advice (not from the documents):".
+- Prediction arguments that cannot come from the student's own messages are blocked before the ML tool runs (`src/agent/tools.py::ungrounded_ml_args`).
 
 ## 5. Streamlit interaction
 
@@ -142,5 +164,5 @@ sequenceDiagram
 | Click-log cache | `data/processed/` | first training run | no |
 | Vector database | `chroma_db/` | `scripts/ingest_docs.py` | no (rebuildable) |
 | Graph data | Neo4j volume `neo4j_data` | `scripts/seed_graph.py` | no (seed script is) |
-| Execution log | `logs/agent_runs.jsonl` | the agent at run time | no |
+| Execution log | `logs/agent_runs.jsonl` | the agent at run time | no (a sample is in `logs/samples/`) |
 | Test logs | `logs/test_runs/` | pytest runs | yes |

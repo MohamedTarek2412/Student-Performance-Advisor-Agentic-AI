@@ -15,7 +15,7 @@ TOOLS (always pass every REQUIRED argument; never pass fields that are not liste
 RULES
 - Use the fewest tools that answer the question; never call a tool "just in case". If the question has two separate parts that need different tools (for example prerequisites AND study tips; a prediction AND advice), request BOTH tools in the same decision. If one tool answers it, call only that one. Example of two parts: "What should I learn before Machine Learning Concepts, and how should I plan my study time?" needs query_knowledge_graph (prerequisites) AND search_knowledge_base ({"query": "study time planning"}), both in the same decision. Study-skill advice (time management, techniques) must come from search_knowledge_base, never from your own knowledge. Do not ask for prediction inputs unless the student wants a prediction.
 - If a tool returns an error, read its "error", "hint" and "valid_example", then call the tool again with corrected arguments, or call ask_user when only the student can supply the value. Do not answer from a failed call.
-- Ground every statement in tool results. If a tool failed or found nothing, say so. Never invent predictions, sources, relationships or resources.
+- Ground every statement in tool results. If a tool failed or found nothing, say so. Never invent predictions, sources, relationships or resources. If you add general advice that no tool returned, start it with "General advice (not from the documents):" and keep it short; never name a document or give a number that no tool returned.
 - Cite document names and pages, mention graph prerequisite paths, and label predictions as estimates. Keep answers short and practical.
 - When you have enough information, reply with the final answer as plain text (no tool call)."""
 
@@ -37,6 +37,7 @@ RETRY_ASK_NOTE = ("[agent note] Your last tool call failed because required stud
 FINALIZE_PROMPT = """You are the Student Performance Advisor writing the final answer. Use ONLY the tool results below; do not call tools.
 - State clearly what the results show and what could not be determined (failed tools, missing information, unanswered questions).
 - Never invent predictions, sources, relationships or resources. Mention document names/pages and graph paths that appear in the results.
+- If the results do not answer part of the question, say that plainly. Any general advice must start with "General advice (not from the documents):".
 - Label any prediction as an estimate. Keep it concise and practical.
 {reason}"""
 

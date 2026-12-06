@@ -43,6 +43,70 @@ Expand-Archive anonymisedData.zip -DestinationPath data\raw\oulad ; Remove-Item 
 .\.venv\Scripts\python.exe -m streamlit run app.py          # web UI (or: scripts/chat_agent.py for the CLI)
 ```
 
+## Operating guide
+
+### Fresh clone: what is included and what you must build
+| Item | In the repository? | How to get it |
+|---|---|---|
+| Source code, tests, test logs (`logs/test_runs/`) | yes | `git clone` |
+| Trained ML models `models/oulad_early.joblib`, `oulad_midterm.joblib`, `oulad_metrics.json` (3 MB) | **yes** | nothing to do; retrain only with `scripts/train_oulad_model.py` (needs the OULAD download) |
+| Study documents `data/docs/` (7 files) and graph seed `data/graph/sample_graph.cypher` | yes | nothing to do |
+| ChromaDB vector database `chroma_db/` | **no** (git-ignored, rebuildable) | `scripts/ingest_docs.py` (below) |
+| Neo4j graph | no (it lives in a Docker volume) | `docker compose up -d`, then `scripts/seed_graph.py` |
+| Ollama model `qwen2.5:3b` | no (Docker volume, about 1.9 GB) | `ollama pull` (see "Local LLM with Ollama") |
+| OULAD dataset (450 MB) | no | only needed to retrain (step 5 above) |
+| Execution log of your own runs `logs/agent_runs.jsonl` | no (created at run time) | a real-run **sample** is in `logs/samples/` |
+
+### Initialize ChromaDB (first-time setup)
+```powershell
+.\.venv\Scripts\python.exe scripts/ingest_docs.py
+```
+This reads `data/docs/`, cleans and chunks the text (800 characters, 100 overlap), embeds each chunk with `sentence-transformers/all-MiniLM-L6-v2` and stores it in `chroma_db/` (collection `educational_docs`). **The first run downloads the embedding model (about 87 MB, needs internet) into the Hugging Face cache**; later runs are offline. Expected output for the sample documents: `7` documents and `19` chunks. Running it again is safe and creates no duplicates (unchanged files are reported as `unchanged`; `--reset` rebuilds only this collection).
+
+Check that semantic search works (the query shares no keywords with the sleep document, yet it comes first):
+```powershell
+.\.venv\Scripts\python.exe -c "from src.tools.rag_tool import search_knowledge_base as s; r=s('why do I forget when I stay up late'); print(r['status'], [(x['source'], round(x['similarity'],2)) for x in r['data']['results']])"
+```
+`tests/test_chroma_rebuild.py` automates this with the real model: fresh ingestion into a temporary database, an idempotent second run, persistence across clients and semantic retrieval.
+
+### Running the tests
+```powershell
+docker compose up -d                                              # Neo4j must be running for the graph tests
+.\.venv\Scripts\python.exe -m pytest -q                           # everything (about 5 to 11 minutes)
+.\.venv\Scripts\python.exe -m pytest -q -m real                   # only tests on real artifacts/services
+.\.venv\Scripts\python.exe -m pytest -q tests/test_agent.py tests/test_agent_reliability.py tests/test_grounding.py   # fast agent tests
+```
+The end of every run prints a **test categories** block and, if Neo4j was down, a red warning with the exact commands to start it (the Neo4j tests are then *skipped*, and the report says so). Each file's docstring states what is real and what is simulated:
+
+| Category | Files | What is real | What is simulated |
+|---|---|---|---|
+| Real artifacts / services | `test_shipped_models.py` (the shipped `.joblib` models), `test_chroma_rebuild.py` (real MiniLM embeddings, real ChromaDB), `test_graph_tool.py` (real Neo4j, isolated test namespace) | the thing under test | nothing |
+| Real tools on synthetic or fake inputs | `test_oulad_ml_tool.py` (models trained on **synthetic** OULAD-like data), `test_rag_tool.py` and `test_rag_loader.py` (ChromaDB with a **fake** hashing embedder, plus one real-embedding test), `test_agent_integration.py` (real ML, ChromaDB and Neo4j tools wired to the agent; **scripted LLM**, fake embedder, synthetic model) | tool code, ChromaDB, Neo4j | the language model, the embedder or the training data |
+| Simulated language model | `test_agent.py`, `test_agent_reliability.py`, `test_grounding.py`, `test_llm_providers.py`, `test_ollama_provider.py` | the LangGraph workflow, validation, limits, grounding code | the LLM (scripted) and the tools (canned results) |
+| Other | UI, architecture-document, sample-log and foundation tests | the code and files checked | |
+
+No pytest test calls a real language model. Real-LLM behaviour was checked by hand with Ollama `qwen2.5:3b` (see "Reliability tuning and live results" and `docs/final_audit.md`).
+
+### Execution logs
+Every decision and tool call is appended to `logs/agent_runs.jsonl` (git-ignored; fields `timestamp`, `run_id`, `iteration`, `action`, `tool`, `tool_input`, `tool_output`, `status`, `error`, `summary`). View it with `Get-Content logs\agent_runs.jsonl -Tail 8`, with `scripts/chat_agent.py "..." -v`, or in the app under **Execution details**. A small **real-run sample** (four runs with `qwen2.5:3b`, with what was injected or canned labelled) is committed in `logs/samples/`; see `logs/samples/README.md`.
+
+### Hardware requirements and 8 GB limits
+- Python 3.11, Docker Desktop and about 5 GB of free disk space (Ollama model 1.9 GB, Neo4j image, PyTorch, OULAD only if retraining).
+- **8 GB RAM is the minimum and is tight.** Windows, Docker Desktop (WSL2), Neo4j (about 0.4 GB), Ollama with `qwen2.5:3b` (about 2.5 GB) and Streamlit with PyTorch (about 1 GB) do not fit comfortably together. On the 8 GB development machine, answers took 3 to 10 minutes, generation fell to about 0.2 tokens/s under memory pressure and requests hit the 600 s timeout. Close the browser and other programs, keep only `neo4j` and `ollama` running, and warm the model up before asking questions.
+- For a smooth demonstration use a machine with 16 GB RAM, or a cloud provider (`LLM_PROVIDER=anthropic` or `gemini`, which need a billed API key and were only tested with mocked clients).
+
+### Troubleshooting
+| Symptom | Fix |
+|---|---|
+| Neo4j tests *skipped* / graph question fails with `neo4j_unavailable` | `docker compose up -d`, wait until `docker compose ps` shows healthy, then `.\.venv\Scripts\python.exe scripts/seed_graph.py`. Docker Desktop itself must be running. |
+| `NEO4J_PASSWORD` error from `docker compose` | set `NEO4J_PASSWORD` in `.env` (copy of `.env.example`) |
+| `test_chroma_rebuild.py` fails with "not in the local Hugging Face cache" | run `.\.venv\Scripts\python.exe scripts/ingest_docs.py` once with internet access |
+| Document search says `collection_not_found` / empty | run `scripts/ingest_docs.py` |
+| "I could not get a decision from the language model (ReadTimeout)" | Ollama is slow or out of memory: check `docker stats`, close other programs, run the warm-up command, or raise `OLLAMA_TIMEOUT` |
+| `model_not_trained` | `models/` is missing: restore it from the repository, or retrain with `scripts/train_oulad_model.py` |
+
+A clean-machine installation (new PC, empty caches) has **not** been tested; the steps above were verified piecewise on the development machine.
+
 ## ML tool: Future Assessment Performance (OULAD)
 
 ### Dataset (primary)
@@ -257,7 +321,7 @@ START -> decide --call_tools--> execute_tools --(iteration < 5)--> decide
 - **Failures never crash the run:** a failed, crashing, unknown or badly-parameterised tool call becomes a structured error result that is fed back to the model and reported in the answer; it is never treated as an empty success.
 
 ### Tool results and grounded answers
-Tool results go back to the model as compact JSON (`tool`, `status`, `error`, `data`) that keeps RAG source/page/chunk/similarity, graph paths and distances, and the ML scenario, label and limitations. The final answer is the model's explanation **plus two sections built by code from the real results**: *Evidence (from tools)* (sources, graph relationships, prediction value) and *Notes* (always the prediction scope: **an estimate of Future Assessment Performance, not a final course grade, and does not predict withdrawal or dropout**; sample-content limitations of the graph and documents; failed tools; and, when the limit was reached, that the answer may be incomplete and what is unresolved).
+Tool results go back to the model as compact JSON (`tool`, `status`, `error`, `data`) that keeps RAG source/page/chunk/similarity, graph paths and distances, and the ML scenario, label and limitations. The final answer is the model's explanation **plus two sections built by code from the real results** (only successful results count as evidence; failed calls appear only in *Notes*; the notes also say when no tool result backs the answer, label the rest as the assistant's own wording, and flag a predicted score or document name in the wording that no tool returned): *Evidence (from tools)* (sources, graph relationships, prediction value) and *Notes* (always the prediction scope: **an estimate of Future Assessment Performance, not a final course grade, and does not predict withdrawal or dropout**; sample-content limitations of the graph and documents; failed tools; and, when the limit was reached, that the answer may be incomplete and what is unresolved).
 
 ### Logging
 Every decision and tool call is appended to `logs/agent_runs.jsonl` and kept in `state.execution_log`: `run_id`, `iteration`, `action`, `tool`, `tool_input`, `tool_output`, `status`, `error`, `summary` (a short decision summary, not reasoning), `timestamp`. Demographic prediction inputs are masked (`<redacted>`), passages are logged as source/chunk/similarity only, and secrets are never logged.
@@ -377,7 +441,7 @@ The first starts Neo4j, the second Ollama (after the one-time `ollama pull qwen2
 It shows clarification questions, accepts follow-up answers, prints the final answer, and ends with a usage line such as `[decisions 3/5 | status: completed | tools: predict_student_performance[ok], search_knowledge_base[ok]]`.
 
 ### Tests
-The suite never calls a paid API: a scripted fake chat model drives decisions, with canned tool doubles (using the real argument schemas) and with the real ML, RAG and Neo4j tools on isolated test data. Mutation checks confirmed the tests fail if the iteration cap or the invented-values guard is broken.
+The suite never calls a paid API: a scripted fake chat model drives decisions, with canned tool doubles (using the real argument schemas) and with the real ML, RAG and Neo4j tools on isolated test data. Mutation checks confirmed the tests fail if the iteration cap or the invented-values guard is broken. See **Operating guide > Running the tests** for which tests use real artifacts (shipped models, real embeddings, real Neo4j) and which are simulated. `tests/test_grounding.py` covers unsupported claims, failed tools, missing and mixed evidence; `tests/test_architecture_doc.py` checks that `docs/architecture.md` matches the compiled graph.
 
 ### Limitations
 - Answer quality depends on the configured model; tool selection and the wording of the explanation are the model's. The code guarantees the cap, the evidence and caveat sections, error handling and the invented-input guard, not the model's prose.

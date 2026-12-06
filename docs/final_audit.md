@@ -119,6 +119,23 @@ No `ANTHROPIC_API_KEY` is configured (checked as a yes/no only; no key was reque
 
 *Findings:* native `ask_user` selection by the 3B model is unreliable (every live clarification came from the prose fallback). The model can skip a needed second tool. *Performance:* CPU only; decisions took about 10 s to 10 min and a full answer 3 to 10 min; with about 0.7 GB of RAM free (Docker, Neo4j, Ollama and Streamlit together on an 8 GB machine) generation dropped to 0.16 to 0.3 tokens/s and requests timed out. Timeouts are reported to the student as a language-model failure, never as a fabricated answer. Anthropic and Gemini remain untested live.
 
+**Addendum 4 (completion sprint after the strict rubric audit):** each gap from the audit was closed or recorded as open.
+
+| Gap from the audit | What was done | Evidence |
+|---|---|---|
+| Architecture diagram out of date | Rewrote the workflow diagram and text: retry self-loop, `retry_count`, five-decision budget (what a decision is, retries consume the same budget), prose-clarification fallback, same-run resumption, evidence filtering | `docs/architecture.md` sections 2-4; `tests/test_architecture_doc.py` compares the doc with the compiled graph, the state fields and the constants |
+| No execution-log deliverable | Committed 22 real log entries from four runs of `qwen2.5:3b` (A, B, D, F), sanitized, with the injected first call (B) and the canned document search (F) labelled | `logs/samples/` and `logs/samples/README.md`; `tests/test_sample_log.py` |
+| Shipped models never tested | Tests load `models/oulad_early.joblib` and `oulad_midterm.joblib`, build inputs from the saved metadata, predict, check structure and the 0-100 range and invalid input, and forbid retraining | `tests/test_shipped_models.py` |
+| ChromaDB not reproducible from a clone | Documented the rebuild (`scripts/ingest_docs.py`, model download about 87 MB, 7 documents / 19 chunks, idempotent) and added a real-embedding test: fresh ingestion, idempotent re-run, persistence, semantic retrieval with no shared keywords. `chroma_db/` stays git-ignored (it is rebuilt, not committed) | README "Initialize ChromaDB"; `tests/test_chroma_rebuild.py` |
+| Real and simulated tests not distinguished | `real` / `simulated` markers, a per-category count at the end of every run, module docstrings, a README table; a red warning with exact commands when Neo4j is down (those tests are then reported as skipped, never silently) | `pytest.ini`, `tests/conftest.py` |
+| Answer wording could add unsupported content | `final.py` now also: says when no tool result backs the answer, labels the rest as the assistant's own wording, and flags a "N out of 100" score and a document name in the wording that no successful tool result (or student message) contains; the prompts ask the model to label general advice. These are heuristics on the wording, not proof of correctness | `src/agent/final.py`, `src/agent/prompts.py`; `tests/test_grounding.py` |
+
+**Final run:** 682 passed, 0 failed, 0 skipped with Neo4j running (4 min 3 s; `logs/test_runs/phase12_completion_pytest.log`; 162 real-artifact/service tests, 258 simulated, 97 mixed; 41 new tests in this sprint: 12 grounding, 3 architecture doc, 4 sample log, 17 shipped models, 5 real-embedding Chroma). Earlier logs are kept.
+
+**Not done, on purpose:** no new live LLM run. On the 8 GB machine only about 1 GB of RAM was free before Docker was started, and the earlier live runs timed out; starting Ollama as well would have risked the same. The Graph + RAG scenario therefore remains **unverified**, and nothing in this addendum claims it passed. Everything about real-LLM behaviour in this document still refers to the 2026-12-02/03 runs.
+
+**Still open:** the document search through the agent has never run with real embeddings against a real LLM (only the tool alone does, in `test_chroma_rebuild.py`); `ask_user` is not selected natively by `qwen2.5:3b`; Anthropic and Gemini are untested live; a clean-machine install was not performed; the grounding checks catch only the two kinds of specifics named above.
+
 ## 5. Remaining limitations
 - Live model behaviour was checked only for Ollama `qwen2.5:3b` and only partly (Addendum 3: Graph+RAG unproven, `ask_user` unreliable, very slow on 8 GB); mitigations are code-level (evidence and caveats appended by code, invented-input guard, hard iteration cap).
 - Prediction quality is modest: early R2 0.17, midterm R2 0.53, one split, OULAD 2013-14 only; predictions are conditional on the student continuing.
@@ -126,4 +143,4 @@ No `ANTHROPIC_API_KEY` is configured (checked as a yes/no only; no key was reque
 - A clean-machine install was not run (it would download several GB, mainly PyTorch); instead `pip check`, an import-vs-requirements scan and a documented, partly verified command sequence were used.
 - First page load of the app takes about 10-20 s (library imports); the first RAG search loads the embedding model (about 10-30 s).
 - Commands are written for Windows PowerShell; other shells not tested. No authentication; conversation memory is in-process only.
-- The folder is not yet a git repository (no commits).
+- The project is a git repository published on GitHub; `chroma_db/`, `data/raw/`, `data/processed/`, `.env` and `logs/agent_runs.jsonl` are git-ignored on purpose.
