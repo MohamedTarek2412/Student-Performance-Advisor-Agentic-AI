@@ -76,13 +76,14 @@ docker compose up -d                                              # Neo4j must b
 .\.venv\Scripts\python.exe -m pytest -q -m real                   # only tests on real artifacts/services
 .\.venv\Scripts\python.exe -m pytest -q tests/test_agent.py tests/test_agent_reliability.py tests/test_grounding.py   # fast agent tests
 ```
-The end of every run prints a **test categories** block and, if Neo4j was down, a red warning with the exact commands to start it (the Neo4j tests are then *skipped*, and the report says so). Each file's docstring states what is real and what is simulated:
+The end of every run prints a **test categories** block (real / simulated / mixed / offline / other; the latest full run: 71 / 258 / 97 / 91 / 165 = 682 passed) and, if Neo4j was down, a red warning with the exact commands to start it (the Neo4j tests are then *skipped*, and the report says so). Each file's docstring states what is real and what is simulated:
 
 | Category | Files | What is real | What is simulated |
 |---|---|---|---|
-| Real artifacts / services | `test_shipped_models.py` (the shipped `.joblib` models), `test_chroma_rebuild.py` (real MiniLM embeddings, real ChromaDB), `test_graph_tool.py` (real Neo4j, isolated test namespace) | the thing under test | nothing |
-| Real tools on synthetic or fake inputs | `test_oulad_ml_tool.py` (models trained on **synthetic** OULAD-like data), `test_rag_tool.py` and `test_rag_loader.py` (ChromaDB with a **fake** hashing embedder, plus one real-embedding test), `test_agent_integration.py` (real ML, ChromaDB and Neo4j tools wired to the agent; **scripted LLM**, fake embedder, synthetic model) | tool code, ChromaDB, Neo4j | the language model, the embedder or the training data |
-| Simulated language model | `test_agent.py`, `test_agent_reliability.py`, `test_grounding.py`, `test_llm_providers.py`, `test_ollama_provider.py` | the LangGraph workflow, validation, limits, grounding code | the LLM (scripted) and the tools (canned results) |
+| **real** | `test_shipped_models.py` (the shipped `.joblib` models), `test_chroma_rebuild.py` (real MiniLM embeddings, real ChromaDB), and the tests in `test_graph_tool.py` that use the live Neo4j database (isolated test namespace) | the thing under test | nothing |
+| **offline** | the rest of `test_graph_tool.py` (validation and error paths that need no database) | tool code | not live evidence |
+| **mixed**: real tools on synthetic or fake inputs | `test_oulad_ml_tool.py` (models trained on **synthetic** OULAD-like data), `test_rag_tool.py` and `test_rag_loader.py` (ChromaDB with a **fake** hashing embedder, plus one real-embedding test), `test_agent_integration.py` (real ML, ChromaDB and Neo4j tools wired to the agent; **scripted LLM**, fake embedder, synthetic model) | tool code, ChromaDB, Neo4j | the language model, the embedder or the training data |
+| **simulated**: language model | `test_agent.py`, `test_agent_reliability.py`, `test_grounding.py`, `test_llm_providers.py`, `test_ollama_provider.py` | the LangGraph workflow, validation, limits, grounding code | the LLM (scripted) and the tools (canned results) |
 | Other | UI, architecture-document, sample-log and foundation tests | the code and files checked | |
 
 No pytest test calls a real language model. Real-LLM behaviour was checked by hand with Ollama `qwen2.5:3b` (see "Reliability tuning and live results" and `docs/final_audit.md`).

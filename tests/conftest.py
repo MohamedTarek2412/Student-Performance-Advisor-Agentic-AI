@@ -65,36 +65,56 @@ def _hermetic_llm_settings(monkeypatch):
 
 
 # ----------------------------------------------------------------------------- report: real vs simulated
-REAL_MODULES = {"test_shipped_models", "test_chroma_rebuild", "test_graph_tool"}      # real artifacts / embeddings / Neo4j
-SIMULATED_MODULES = {"test_agent", "test_agent_reliability", "test_grounding", "test_llm_providers",
-                     "test_ollama_provider"}                                          # scripted LLM or mocked clients
-MIXED_MODULES = {"test_agent_integration", "test_oulad_ml_tool", "test_rag_tool"}     # real tool code on synthetic data / fake embedder
+# Categories (one marker per test, set at collection time):
+#   real       the real artifact or service is exercised: shipped models, real embeddings, a live Neo4j database
+#   simulated  scripted LLM, mocked provider clients
+#   mixed      real tool code wired to a synthetic model, a fake embedder or a scripted LLM
+#   offline    real tool code on its validation / error paths; no service or model is needed (not live evidence)
+REAL_MODULES = {"test_shipped_models", "test_chroma_rebuild"}
+SIMULATED_MODULES = {"test_agent", "test_agent_reliability", "test_grounding", "test_llm_providers", "test_ollama_provider"}
+MIXED_MODULES = {"test_agent_integration", "test_oulad_ml_tool", "test_rag_tool"}
+GRAPH_MODULE = "test_graph_tool"          # real only for the tests that use the live database (below)
+CATEGORIES = ("real", "simulated", "mixed", "offline")
 
 
 def _module_of(nodeid: str) -> str:
     return nodeid.split("::")[0].replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".py")
 
 
+def _uses_live_neo4j(item) -> bool:
+    """A graph test is 'real' only if it needs the running database: the Neo4j skip marker or a DB-backed fixture."""
+    if any(m.name == "skipif" and "Neo4j" in str(m.kwargs.get("reason", "")) for m in item.iter_markers()):
+        return True
+    return bool({"ns", "fresh_ns"} & set(item.fixturenames))
+
+
 def pytest_collection_modifyitems(items):
     for item in items:
         module = item.module.__name__.rsplit(".", 1)[-1]
         if module in REAL_MODULES:
-            item.add_marker(pytest.mark.real)
+            category = "real"
+        elif module == GRAPH_MODULE:
+            category = "real" if _uses_live_neo4j(item) else "offline"
         elif module in SIMULATED_MODULES:
-            item.add_marker(pytest.mark.simulated)
+            category = "simulated"
+        elif module in MIXED_MODULES:
+            category = "mixed"
+        else:
+            continue
+        item.add_marker(getattr(pytest.mark, category))
 
 
 def pytest_terminal_summary(terminalreporter):
     stats = terminalreporter.stats
     passed = [r for r in stats.get("passed", []) if r.when == "call"]
-
-    def count(modules):
-        return sum(1 for r in passed if _module_of(r.nodeid) in modules)
-
+    counts = {c: sum(1 for r in passed if c in r.keywords) for c in CATEGORIES}
+    other = len(passed) - sum(counts.values())
     terminalreporter.write_sep("-", "test categories (passed)")
-    terminalreporter.write_line(f"real artifacts/services (shipped models, real embeddings, real Neo4j): {count(REAL_MODULES)}")
-    terminalreporter.write_line(f"simulated (scripted LLM, mocked provider clients): {count(SIMULATED_MODULES)}")
-    terminalreporter.write_line(f"mixed (real tool code on synthetic data or a fake embedder; see each module docstring): {count(MIXED_MODULES)}")
+    terminalreporter.write_line(f"real (shipped models, real embeddings, live Neo4j): {counts['real']}")
+    terminalreporter.write_line(f"simulated (scripted LLM, mocked provider clients): {counts['simulated']}")
+    terminalreporter.write_line(f"mixed (real tool code on synthetic data, a fake embedder or a scripted LLM): {counts['mixed']}")
+    terminalreporter.write_line(f"offline (real tool validation/error paths, no service needed; not live evidence): {counts['offline']}")
+    terminalreporter.write_line(f"other (UI, documents, logs, configuration): {other}")
     skipped = [r for r in stats.get("skipped", []) if "Neo4j is not running" in str(r.longrepr)]
     if skipped:
         terminalreporter.write_sep("!", f"{len(skipped)} Neo4j tests were SKIPPED: Neo4j is not running", red=True)
