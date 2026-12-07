@@ -292,3 +292,30 @@ def test_cli_helpers_format_results(tmp_path):
     assert usage_summary(r, 5) == "[decisions 2/5 | status: completed | tools: search_knowledge_base[ok]]"
     lines = format_log(r.log)
     assert lines[0].startswith("  #1 decide search_knowledge_base [ok]") and any("tool_call" in x for x in lines)
+
+
+@needs_neo4j
+def test_a_subject_name_in_a_topic_query_is_explained_and_the_retry_reaches_topics_covered(real, tmp_path):
+    """Seen live: 'prerequisites of Python programming' failed with topic_not_found because Python Programming is a SUBJECT."""
+    agent, llm = make(real, tmp_path, [
+        call((GRAPH_TOOL, {"query_type": "prerequisites", "name": "Python programming"})),
+        say("That did not work, let me look again."),
+        call((GRAPH_TOOL, {"query_type": "topics_covered", "name": "Python Programming"})),
+        say("The subject covers these topics.")])
+    r = agent.ask("Find the prerequisite topics required before learning Python programming.")
+    first, second = [t["result"] for t in r.state["tool_results"]]
+    assert first["error"].startswith("wrong_query_type") and "subject" in first["error"].lower()
+    assert first["data"]["valid_example"] == {"query_type": "topics_covered", "name": "Python Programming"}
+    assert second["status"] == "ok" and r.state["retry_count"] == 1 and r.iterations == 4
+    assert "Python Basics" in r.response                                  # real topics of the subject, from Neo4j
+
+
+@needs_neo4j
+def test_topics_covered_by_a_real_subject_includes_real_prerequisite_edges(real, tmp_path):
+    agent, llm = make(real, tmp_path, [call((GRAPH_TOOL, {"query_type": "topics_covered", "name": "Python Programming"})), say("ok")])
+    r = agent.ask("What does the Python Programming subject cover?")
+    d = tool_data(r, GRAPH_TOOL)["data"]
+    edges = {e["topic"]: e["requires"] for e in d["prerequisite_edges"]}
+    assert d["prerequisite_edges_complete"] is True and edges["Pandas DataFrames"] == ["NumPy Arrays"]
+    assert edges["Control Flow"] == ["Python Basics"] and "Python Basics" not in edges     # a root topic has no prerequisites
+    assert "Direct prerequisites among them:" in r.response and "Pandas DataFrames requires NumPy Arrays" in r.response

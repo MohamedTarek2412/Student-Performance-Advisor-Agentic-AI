@@ -322,3 +322,56 @@ def test_agent_notes_do_not_leak_into_the_next_question_history(tmp_path):
     agent.ask(Q_GRAPH)
     agent.ask("thanks")
     assert not notes(llm.decision_inputs[-1])
+
+
+# ============================================================ subject vs topic (SIMULATED graph tool, no database needed)
+def test_a_subject_name_gets_a_wrong_query_type_error_instead_of_a_bare_not_found(monkeypatch):
+    from src.tools import graph_tool
+    monkeypatch.setattr(graph_tool, "find_prerequisites", lambda *a, **k: error("topic_not_found: no topic named 'x'"))
+    monkeypatch.setattr(graph_tool, "find_topics_covered",
+                        lambda *a, **k: ok({"scope": {"type": "subject", "id": "python-programming", "name": "Python Programming"}}))
+    r = run_tool(build_tools(), GRAPH_TOOL, {"query_type": "prerequisites", "name": "Python programming"})
+    assert r["error"].startswith("wrong_query_type") and "topics_covered" in r["error"]
+    assert r["data"]["valid_example"] == {"query_type": "topics_covered", "name": "Python Programming"}
+    assert error_kind(r) == "correct"
+
+
+def test_a_genuinely_unknown_topic_stays_a_plain_not_found(monkeypatch):
+    from src.tools import graph_tool
+    monkeypatch.setattr(graph_tool, "find_prerequisites", lambda *a, **k: error("topic_not_found: no topic named 'x'"))
+    monkeypatch.setattr(graph_tool, "find_topics_covered", lambda *a, **k: error("scope_not_found: no subject named 'x'"))
+    r = run_tool(build_tools(), GRAPH_TOOL, {"query_type": "prerequisites", "name": "Nonsense"})
+    assert r["error"].startswith("topic_not_found") and error_kind(r) is None
+
+
+# ============================================================ prerequisite relationships for a subject (SIMULATED graph tool)
+def test_topics_covered_carries_the_direct_prerequisite_edges_between_its_topics(monkeypatch):
+    from src.agent.final import evidence_lines
+    from src.tools import graph_tool
+    topics = [{"id": "a", "name": "Python Basics", "difficulty": 1}, {"id": "b", "name": "Control Flow", "difficulty": 1},
+              {"id": "c", "name": "Functions", "difficulty": 2}]
+    monkeypatch.setattr(graph_tool, "find_topics_covered", lambda *a, **k: ok(
+        {"scope": {"type": "Subject", "name": "Python Programming"}, "n_results": 3, "topics": topics}))
+    needs = {"Python Basics": [], "Control Flow": ["Python Basics"], "Functions": ["Control Flow", "Python Basics"]}
+    calls = []
+    def fake_prereq(name, max_depth=3, **k):
+        calls.append((name, max_depth))
+        return ok({"prerequisites": [{"name": n} for n in needs[name]]})
+    monkeypatch.setattr(graph_tool, "find_prerequisites", fake_prereq)
+    r = run_tool(build_tools(), GRAPH_TOOL, {"query_type": "topics_covered", "name": "Python Programming"})
+    assert r["status"] == "ok" and r["data"]["prerequisite_edges_complete"] is True
+    assert r["data"]["prerequisite_edges"] == [{"topic": "Control Flow", "requires": ["Python Basics"]},
+                                               {"topic": "Functions", "requires": ["Control Flow", "Python Basics"]}]
+    assert all(depth == 1 for _, depth in calls) and len(calls) == 3                 # direct edges only, one query per topic
+    line = evidence_lines([{"iteration": 1, "tool": GRAPH_TOOL, "args": {"query_type": "topics_covered", "name": "Python Programming"},
+                            "result": r}])[0]
+    assert "Direct prerequisites among them: Control Flow requires Python Basics; Functions requires Control Flow, Python Basics" in line
+
+
+def test_a_failing_edge_query_marks_the_edges_incomplete_instead_of_hiding_it(monkeypatch):
+    from src.tools import graph_tool
+    monkeypatch.setattr(graph_tool, "find_topics_covered", lambda *a, **k: ok(
+        {"scope": {"type": "Subject", "name": "S"}, "n_results": 1, "topics": [{"id": "a", "name": "A", "difficulty": 1}]}))
+    monkeypatch.setattr(graph_tool, "find_prerequisites", lambda *a, **k: error("neo4j_unavailable: down"))
+    r = run_tool(build_tools(), GRAPH_TOOL, {"query_type": "topics_covered", "name": "S"})
+    assert r["status"] == "ok" and r["data"]["prerequisite_edges"] == [] and r["data"]["prerequisite_edges_complete"] is False

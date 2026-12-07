@@ -61,7 +61,9 @@ def _graph_line(rec: dict[str, Any]) -> str | None:
     if qt == "topics_covered":
         sc = d.get("scope", {})
         names = ", ".join(t["name"] for t in d.get("topics", [])[:8])
-        return f"Graph, {sc.get('type', 'scope')} {sc.get('name')} covers {d.get('n_results', 0)} topics: {names}"
+        line = f"Graph, {sc.get('type', 'scope')} {sc.get('name')} covers {d.get('n_results', 0)} topics: {names}"
+        edges = "; ".join(f"{e['topic']} requires {', '.join(e['requires'])}" for e in d.get("prerequisite_edges", [])[:12])
+        return line + (f". Direct prerequisites among them: {edges}" if edges else "")
     if qt == "search":
         body = "; ".join(f"{r['label']}: {r['name']}" for r in d.get("results", [])[:6])
         return f"Graph search '{d.get('query')}': " + (body or "no matches")

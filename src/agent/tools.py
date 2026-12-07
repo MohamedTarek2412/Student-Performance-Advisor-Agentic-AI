@@ -27,6 +27,7 @@ RAG_TOOL = "search_knowledge_base"
 GRAPH_TOOL = "query_knowledge_graph"
 ASK_TOOL = "ask_user"
 DATA_TOOLS = (ML_TOOL, RAG_TOOL, GRAPH_TOOL)
+TOPIC_QUERIES = ("prerequisites", "dependents", "related", "resources")   # query types whose `name` must be a topic
 GRAPH_QUERY_TYPES = ("prerequisites", "dependents", "related", "resources", "topics_covered", "search", "schema")
 # One valid call per tool, shown to the model inside validation errors so a failed call can be corrected.
 VALID_EXAMPLES: dict[str, dict[str, Any]] = {
@@ -74,7 +75,7 @@ class GraphArgs(_Strict):
     query_type: Literal[GRAPH_QUERY_TYPES] = Field(  # type: ignore[valid-type]
         ..., description="REQUIRED. Exactly one of: prerequisites (topics to learn BEFORE `name`), dependents (topics "
         "that need `name`), related (related topics), resources (learning resources for a topic), topics_covered "
-        "(topics in a subject or course), search (keyword search), schema (describe the graph).")
+        "(topics in a subject or course, plus the direct prerequisite relationships among them), search (keyword search), schema (describe the graph).")
     name: str | None = Field(None, description="REQUIRED for every query_type except schema: topic name "
                              "(prerequisites/dependents/related/resources), subject or course name (topics_covered), "
                              "or search text (search).")
@@ -128,6 +129,25 @@ def build_tools(cfg: ToolConfig | None = None) -> dict[str, ToolSpec]:
                                               chroma_path=cfg.chroma_path, embedder=cfg.embedder)
 
     def graph(args: dict[str, Any]) -> ToolResult:
+        res = graph_query(args)
+        q, name = args["query_type"], args.get("name")
+        if (name and q in TOPIC_QUERIES and res["status"] == "error"
+                and str(res["error"]).startswith("topic_not_found")):
+            # A subject or course is not a topic: tell the model which query type fits instead of a bare "not found".
+            kw = {"namespace": cfg.graph_namespace, "settings": cfg.neo4j_settings}
+            probe = graph_tool.find_topics_covered(name, limit=50, **kw)
+            if probe["status"] == "ok":
+                scope = probe["data"].get("scope", {})
+                return error(f"wrong_query_type: {scope.get('name', name)!r} is a {scope.get('type', 'subject or course')}, "
+                             f"not a topic, so '{q}' does not apply to it; use query_type 'topics_covered' to list the "
+                             "topics it covers, then query individual topics",
+                             {"valid_example": {"query_type": "topics_covered", "name": scope.get("name", name)},
+                              "scope": scope})
+        if q == "topics_covered" and name and res["status"] == "ok":
+            res = with_prerequisite_edges(res, {"namespace": cfg.graph_namespace, "settings": cfg.neo4j_settings})
+        return res
+
+    def graph_query(args: dict[str, Any]) -> ToolResult:
         kw = {"namespace": cfg.graph_namespace, "settings": cfg.neo4j_settings}
         q, name = args["query_type"], args.get("name")
         if q == "schema":
@@ -171,6 +191,28 @@ def build_tools(cfg: ToolConfig | None = None) -> dict[str, ToolSpec]:
 
 
 # ----------------------------------------------------------------------------- execution
+MAX_EDGE_TOPICS = 12
+
+
+def with_prerequisite_edges(res: ToolResult, kw: dict[str, Any]) -> ToolResult:
+    """Add the DIRECT prerequisite relationships among the topics of a subject/course to a `topics_covered` result, so
+    a learning order can be read from the graph itself. Each edge comes from a real `find_prerequisites` call."""
+    data = dict(res["data"] or {})
+    topics = [t["name"] for t in data.get("topics", [])][:MAX_EDGE_TOPICS]
+    edges: list[dict[str, Any]] = []
+    complete = len(topics) == len(data.get("topics", []))
+    for topic in topics:
+        r = graph_tool.find_prerequisites(topic, max_depth=1, **kw)
+        if r["status"] != "ok":
+            complete = False
+            continue
+        needs = [p["name"] for p in (r["data"] or {}).get("prerequisites", [])]
+        if needs:
+            edges.append({"topic": topic, "requires": needs})
+    data["prerequisite_edges"] = edges
+    data["prerequisite_edges_complete"] = complete
+    return {**res, "data": data}
+
 # Arguments that must literally come from the student's own words (never invented by the model).
 LITERAL_ML_ARGS = ("code_module", "code_presentation", "studied_credits", "num_of_prev_attempts", "date_registration")
 # Numeric ml arguments that may be computed from numbers the student gave (a mean, a count, ...).
@@ -236,7 +278,7 @@ def validation_error(name: str, raw_args: dict[str, Any], exc: ValidationError) 
 
 # Failure codes the model can act on. `CORRECTABLE`: a better call may succeed; `ASK`: only the student can help.
 # Anything else (database down, topic not found, invalid_values, ...) is final and must be reported as it is.
-CORRECTABLE_ERRORS = ("invalid_arguments", "unknown_tool", "unknown_fields", "invalid_top_k", "invalid_max_depth",
+CORRECTABLE_ERRORS = ("invalid_arguments", "wrong_query_type", "unknown_tool", "unknown_fields", "invalid_top_k", "invalid_max_depth",
                       "invalid_limit", "invalid_level", "invalid_resource_type", "invalid_node_types", "invalid_topic",
                       "empty_topic", "empty_query", "invalid_query", "invalid_include_same_subject")
 ASK_ERRORS = ("missing_fields", "ungrounded_arguments")
