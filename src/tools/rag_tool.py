@@ -22,7 +22,7 @@ from typing import Any, Callable, Protocol
 import chromadb
 from chromadb.config import Settings
 
-from src import config
+from src import config, timing
 from src.logging_utils import get_logger
 from src.schemas import ToolResult, error, ok
 from src.tools import rag_loader as rl
@@ -32,6 +32,26 @@ logger = get_logger(__name__)
 MAX_TOP_K = 50
 EMBED_BATCH = 64
 SIMILARITY_NOTE = "similarity = 1 - cosine distance (higher is more similar, 1.0 is identical)"
+# A search always returns the nearest passages, even for a question the documents do not cover. These per-model values
+# separate the two cases. They were measured on the sample documents with 38 labelled queries (20 covered: best
+# similarity 0.39 to 0.78; 18 not covered: 0.02 to 0.33) and the midpoint of the gap was taken; the gap is narrow, so
+# tests/test_rag_relevance.py re-checks it with the real model. A model without an entry is not filtered.
+CALIBRATED_MIN_SIMILARITY = {"sentence-transformers/all-MiniLM-L6-v2": 0.36}
+NO_RELEVANT_NOTE = ("No retrieved passage reached the relevance threshold, so the knowledge base does not appear to contain "
+                    "information on this question. Say so; do not present these passages or other sources as findings.")
+
+
+def relevance_threshold(model_name: str, override: float | str | None = "auto") -> float | None:
+    """Similarity a passage needs to count as relevant for `model_name`; None = no check. `override` (a number, or the
+    RAG_MIN_SIMILARITY setting when it is not empty) wins over the calibrated value; 0 disables the check."""
+    if override == "auto":
+        raw = config.RAG_MIN_SIMILARITY
+        override = float(raw) if raw else None
+        if override is None:
+            return CALIBRATED_MIN_SIMILARITY.get(model_name)
+    if override is None or float(override) <= 0:
+        return None
+    return float(override)
 
 
 class Embedder(Protocol):
@@ -239,8 +259,13 @@ def search_knowledge_base(
     collection_name: str | None = None,
     chroma_path: Path | str | None = None,
     embedder: Embedder | None = None,
+    min_similarity: float | str | None = "auto",
 ) -> ToolResult:
-    """Semantic search. Returns the top_k most similar chunks with their source metadata."""
+    """Semantic search. Returns the top_k most similar chunks with their source metadata.
+
+    Retrieval always returns the nearest passages, relevant or not, so each result is checked against the relevance
+    threshold of the embedding model (see `relevance_threshold`; `min_similarity` overrides it, 0 disables it). Passages
+    below it are listed without text in `below_threshold` and `sufficient` says whether anything relevant was found."""
     if not isinstance(query, str):
         return error("invalid_query: query must be a string")
     if not query.strip():
@@ -249,7 +274,8 @@ def search_knowledge_base(
         return error(f"invalid_top_k: top_k must be an integer between 1 and {MAX_TOP_K}")
 
     name = collection_name or config.CHROMA_COLLECTION
-    col, err = _open_collection(name, chroma_path)
+    with timing.span("chroma.open_collection"):
+        col, err = _open_collection(name, chroma_path)
     if err:
         return err
     try:
@@ -265,13 +291,16 @@ def search_knowledge_base(
         return error(f"chroma_error: {type(exc).__name__}: {exc}")
 
     try:
-        qvec = embedder([query.strip()])[0]
+        with timing.span("embedding.generate", model=embedder.model_name):
+            qvec = embedder([query.strip()])[0]
     except Exception as exc:
         logger.exception("query embedding failed")
         return error(f"embedding_error: {type(exc).__name__}: {exc}")
     try:
-        res = col.query(query_embeddings=[qvec], n_results=min(top_k, n_chunks),
-                        include=["documents", "metadatas", "distances"])
+        with timing.span("chroma.retrieve", top_k=top_k) as detail:
+            res = col.query(query_embeddings=[qvec], n_results=min(top_k, n_chunks),
+                            include=["documents", "metadatas", "distances"])
+            detail["returned"] = len(res["documents"][0])
     except Exception as exc:
         logger.exception("chroma query failed")
         return error(f"chroma_error: {type(exc).__name__}: {exc}")
@@ -284,10 +313,23 @@ def search_knowledge_base(
             "title": meta.get("title"), "doc_id": meta.get("doc_id"), "chunk_id": meta.get("chunk_id"),
             "chunk_index": meta.get("chunk_index"), "distance": round(float(dist), 4),
             "similarity": round(1.0 - float(dist), 4), "metadata": meta})
-    logger.info("search %r top_k=%d -> %d results (best similarity %s)", query.strip()[:80], top_k,
-                len(results), results[0]["similarity"] if results else None)
-    return ok({"query": query.strip(), "top_k": top_k, "collection": name,
-               "embedding_model": embedder.model_name, "score_note": SIMILARITY_NOTE, "results": results})
+    best = results[0]["similarity"] if results else None
+    threshold = relevance_threshold(embedder.model_name, min_similarity)
+    below: list[dict[str, Any]] = []
+    if threshold is not None:
+        below = [{"source": r["source"], "chunk_id": r["chunk_id"], "similarity": r["similarity"]}
+                 for r in results if r["similarity"] < threshold]
+        results = [r for r in results if r["similarity"] >= threshold]
+    sufficient = bool(results)
+    logger.info("search %r top_k=%d -> %d relevant of %d (best similarity %s, threshold %s)", query.strip()[:80], top_k,
+                len(results), len(results) + len(below), best, threshold)
+    data = {"query": query.strip(), "top_k": top_k, "collection": name,
+            "embedding_model": embedder.model_name, "score_note": SIMILARITY_NOTE, "results": results,
+            "relevance_checked": threshold is not None, "min_similarity": threshold, "best_similarity": best,
+            "sufficient": sufficient, "below_threshold": below}
+    if not sufficient:
+        data["note"] = NO_RELEVANT_NOTE
+    return ok(data)
 
 
 # ----------------------------------------------------------------------------- statistics

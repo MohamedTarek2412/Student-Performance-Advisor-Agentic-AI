@@ -26,6 +26,7 @@ OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").strip()
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:3b").strip()
 OLLAMA_NUM_CTX = os.getenv("OLLAMA_NUM_CTX", "8192").strip()        # context window in tokens (prompt + tools + results)
 OLLAMA_TEMPERATURE = os.getenv("OLLAMA_TEMPERATURE", "0").strip()   # 0 = most deterministic tool calling
+OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "30m").strip()   # how long the server keeps the model in RAM after a request (the compose default is 5m)
 OLLAMA_TIMEOUT = os.getenv("OLLAMA_TIMEOUT", "600").strip()         # seconds per request (CPU inference is slow; the first one loads the model)
 
 # Used when LLM_MODEL is not set (anthropic/gemini). "gemini-flash-latest" is Google's alias for the newest Flash
@@ -45,6 +46,9 @@ GRAPH_SEED_FILE = ROOT / "data" / "graph" / "sample_graph.cypher"
 CHROMA_PATH = _path("CHROMA_PATH", "chroma_db")
 CHROMA_COLLECTION = os.getenv("CHROMA_COLLECTION", "educational_docs")
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+# Minimum cosine similarity for a passage to count as relevant. Empty = the value calibrated for the embedding model
+# (see src/tools/rag_tool.py CALIBRATED_MIN_SIMILARITY and tests/test_rag_relevance.py); "0" turns the check off.
+RAG_MIN_SIMILARITY = os.getenv("RAG_MIN_SIMILARITY", "").strip()
 CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", "800"))        # characters
 CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", "100"))  # characters
 MODEL_DIR = _path("MODEL_DIR", "models")  # holds oulad_early.joblib, oulad_midterm.joblib

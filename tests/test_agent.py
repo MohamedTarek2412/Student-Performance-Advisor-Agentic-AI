@@ -16,7 +16,8 @@ from src.agent.graph import MAX_CALLS_PER_DECISION, AgentRuntime
 from src.agent.llm import build_default_llm
 from src.agent.state import serialize_state
 from src.agent.tools import ASK_TOOL, GRAPH_TOOL, ML_TOOL, RAG_TOOL
-from tests.agent_helpers import (FakeTools, ScriptedLLM, ask, call, err_result, failing, graph_ok, ml_ok, rag_ok, say)
+from tests.agent_helpers import (FakeTools, ScriptedLLM, ask, call, err_result, failing, graph_ok, ml_ok, rag_ok, say,
+                                 without_notes)
 
 RAG_ARGS = {"query": "time management tips"}
 GRAPH_ARGS = {"query_type": "prerequisites", "name": "Machine Learning Concepts"}
@@ -118,7 +119,7 @@ def test_missing_information_triggers_a_clarification_and_then_resumes(tmp_path)
     r2 = agent.ask("BBB, 2014J")
     assert r2.status == st.COMPLETED and r2.iterations == 3          # counter carried over, not reset
     assert fake.calls[ML_TOOL][0] == ML_ARGS
-    msgs = llm.decision_inputs[1]
+    msgs = without_notes(llm.decision_inputs[1])
     kinds = [type(m).__name__ for m in msgs]
     assert kinds[-2:] == ["ToolMessage", "HumanMessage"]               # ask_user answered with a tool result, then the reply
     assert msgs[-1].content == "BBB, 2014J" and msgs[1].content == "Can you predict my performance?"
@@ -195,21 +196,22 @@ def test_agent_recovers_from_a_tool_error_in_a_later_decision(tmp_path):
 
 
 def test_recovered_failures_are_labelled_as_such_in_the_notes(tmp_path):
-    seq = iter([err_result("topic_not_found: no topic named 'x'; did you mean: Perceptron?"), graph_ok()])
+    seq = iter([err_result("graph_error: transient failure"), graph_ok()])
     fake = FakeTools(graph=lambda a: next(seq))
     agent, llm, _ = make(tmp_path, [call((GRAPH_TOOL, GRAPH_ARGS)), call((GRAPH_TOOL, GRAPH_ARGS)), say("fixed")], fake)
     r = agent.ask("prereqs of x")
-    assert "Knowledge-graph query failed (topic_not_found" in r.response
+    assert "Knowledge-graph query failed (graph_error" in r.response
     assert "a later call to the same tool succeeded" in r.response and "no result from it was used" not in r.response
 
 
 def test_graph_not_found_error_keeps_suggestions_for_the_model(tmp_path):
     fake = FakeTools(graph=lambda a: {"status": "error", "data": {"query": "x", "suggestions": ["Perceptron"]},
                                       "error": "topic_not_found: no topic named 'x'; did you mean: Perceptron?"})
-    agent, llm, _ = make(tmp_path, [call((GRAPH_TOOL, GRAPH_ARGS)), say("Did you mean Perceptron?")], fake)
-    agent.ask("prerequisites of x")
-    fed = json.loads(tool_msgs(llm.decision_inputs[1])[0].content)
+    agent, llm, _ = make(tmp_path, [call((GRAPH_TOOL, GRAPH_ARGS))], fake)
+    r = agent.ask("prerequisites of x")
+    fed = json.loads(tool_msgs(r.state["messages"])[0].content)             # the structured error with the suggestions
     assert fed["data"]["suggestions"] == ["Perceptron"]
+    assert r.status == st.NEEDS_CLARIFICATION and "Perceptron" in r.response and r.iterations == 1   # the student is asked
 
 
 # ============================================================ structured feedback and grounding
@@ -338,9 +340,11 @@ def test_clarification_on_the_fifth_decision_waits_for_the_student(tmp_path):
 def test_the_last_decision_is_announced_to_the_model(tmp_path):
     agent, llm, fake = make(tmp_path, [call((RAG_TOOL, {"query": f"q{i}"})) for i in range(4)] + [say("end")])
     agent.ask("x")
-    heads = [m[0].content for m in llm.decision_inputs]
-    assert all(f"Decision {i} of 5" in h for i, h in enumerate(heads, start=1))
-    assert "LAST decision" in heads[4] and "LAST decision" not in heads[3]
+    tails = [m[-1].content for m in llm.decision_inputs]                 # the note is the LAST message of each decision
+    assert all(f"Decision {i} of 5" in t for i, t in enumerate(tails, start=1))
+    assert "LAST decision" in tails[4] and "LAST decision" not in tails[3]
+    heads = {m[0].content for m in llm.decision_inputs}
+    assert len(heads) == 1 and "Decision" not in heads.pop()           # constant system prompt: the server can reuse its prefix
 
 
 @pytest.mark.parametrize("bad", [0, 6, -1, True, "5", 2.5])
@@ -440,7 +444,7 @@ def test_a_new_request_resets_counters_but_keeps_conversation_context(tmp_path):
     r1 = agent.ask("first question")
     r2 = agent.ask("second question")
     assert r1.iterations == 2 and r2.iterations == 1 and r2.tool_calls == []
-    prior = [type(m).__name__ + ":" + str(m.content)[:14] for m in llm.decision_inputs[2][1:]]
+    prior = [type(m).__name__ + ":" + str(m.content)[:14] for m in without_notes(llm.decision_inputs[2])[1:]]
     assert prior[0].startswith("HumanMessage:first questi") and prior[-1].startswith("HumanMessage:second quest")
     assert any(p.startswith("AIMessage:first answer") for p in prior)
 
@@ -536,6 +540,7 @@ def test_system_prompt_states_the_rules(tmp_path):
     agent.ask("hello")
     sys_msg = llm.decision_inputs[0][0].content
     for needle in ("NOT a final course grade", "does NOT predict withdrawal", "Never guess or invent", "fewest tools",
-                   "Ground every statement", "ask_user", "Decision 1 of 5"):
+                   "Ground every statement", "ask_user", "OPTIONAL", "REQUIRED code_module and code_presentation"):
         assert needle in sys_msg, needle
+    assert "Decision 1 of 5" in llm.decision_inputs[0][-1].content          # announced in the trailing note, not the system prompt
     assert re.search(r"Early scenario", sys_msg) and re.search(r"Midterm scenario", sys_msg)

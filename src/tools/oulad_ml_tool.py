@@ -21,6 +21,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+import functools
+
 import joblib
 import numpy as np
 import pandas as pd
@@ -33,7 +35,7 @@ from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, StandardScaler
 
-from src import config
+from src import config, timing
 from src.logging_utils import get_logger
 from src.schemas import ToolResult, error, ok
 from src.tools import oulad_data as od
@@ -174,6 +176,24 @@ NUM_RANGES: dict[str, tuple[float, float]] = {
 }
 
 
+@functools.lru_cache(maxsize=4)
+def _load_bundle(path: str, mtime_ns: int, size: int) -> dict:
+    """Load a saved model once per file version (a retrained file has a new mtime/size, so it is never stale)."""
+    return joblib.load(path)
+
+
+def load_model(path: Path) -> dict:
+    st = path.stat()
+    return _load_bundle(str(path), st.st_mtime_ns, st.st_size)
+
+
+# Imputation: fields the student does not give are NOT defaulted by this tool; the saved pipeline fills them with
+# the median (numbers) or the most frequent value (categories) of the training students. Reported with every prediction.
+IMPUTATION_NOTE = ("Fields that were not provided were filled by the model's preprocessing with typical values from the "
+                   "training students (median for numbers, most frequent for categories); the estimate is therefore less "
+                   "personal. Required fields are never defaulted.")
+
+
 def _provided(features: dict, name: str) -> bool:
     return features.get(name) is not None
 
@@ -278,7 +298,8 @@ def predict_future_assessment(
     if not path.exists():
         return error(f"model_not_trained: {path} not found; run scripts/train_oulad_model.py")
     try:
-        bundle = joblib.load(path)
+        with timing.span("ml.model_load"):
+            bundle = load_model(path)
     except Exception as exc:  # corrupt file, version mismatch, ...
         logger.exception("model load failed")
         return error(f"prediction_failed: {type(exc).__name__}: {exc}")
@@ -288,7 +309,8 @@ def predict_future_assessment(
         return error(err)
     try:
         row = _feature_row(clean, bundle)
-        pred = float(np.clip(bundle["pipeline"].predict(row)[0], 0, 100))
+        with timing.span("ml.predict", scenario=chosen):
+            pred = float(np.clip(bundle["pipeline"].predict(row)[0], 0, 100))
     except Exception as exc:
         logger.exception("prediction failed")
         return error(f"prediction_failed: {type(exc).__name__}: {exc}")
@@ -310,7 +332,13 @@ def predict_future_assessment(
         "warnings": warns,
         "inputs_used": clean,
         "ignored_fields": ignored,
-        "optional_fields_not_provided": sorted(
+        "required_fields": REQUIRED[chosen],
+        "optional_fields_provided": sorted(f for f in clean if f not in REQUIRED[chosen]),
+        "imputed_fields": sorted(
+            f for f in (RAW_BASE + EARLY_EXTRA + (MIDTERM_EXTRA if chosen == "midterm" else []))
+            if f not in clean),
+        "imputation_note": IMPUTATION_NOTE,
+        "optional_fields_not_provided": sorted(      # same list as imputed_fields (kept for older callers)
             f for f in (RAW_BASE + EARLY_EXTRA + (MIDTERM_EXTRA if chosen == "midterm" else []))
             if f not in clean),
         "model_test_metrics": res["random_forest"],

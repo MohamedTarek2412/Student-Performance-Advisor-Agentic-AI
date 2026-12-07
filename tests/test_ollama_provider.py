@@ -56,8 +56,8 @@ def test_client_arguments_are_exactly_these_and_contain_nothing_gpu_specific(mon
     ollama_cfg(monkeypatch, url="http://localhost:11434/", ctx="4096", temp="0.2", timeout="120", max_tokens=700)
     build_default_llm()
     assert calls == [{"model": "qwen2.5:3b", "base_url": "http://localhost:11434", "temperature": 0.2, "num_ctx": 4096,
-                      "num_predict": 700, "client_kwargs": {"timeout": 120.0}}]
-    assert not {"num_gpu", "main_gpu", "num_thread", "keep_alive"} & set(calls[0])
+                      "num_predict": 700, "keep_alive": "30m", "client_kwargs": {"timeout": 120.0}}]
+    assert not {"num_gpu", "main_gpu", "num_thread"} & set(calls[0])           # keep_alive is a memory setting, not a GPU one
 
 
 def test_provider_argument_selects_ollama_over_the_environment(monkeypatch):
@@ -360,7 +360,8 @@ def test_requests_carry_the_four_tools_and_the_configured_options(server, tmp_pa
     opts = dict(req["options"]) if not isinstance(req["options"], dict) else req["options"]
     assert opts.get("num_ctx") == 8192 and opts.get("temperature") == 0 and opts.get("num_predict") == config.LLM_MAX_TOKENS
     assert not {"num_gpu", "main_gpu"} & set(opts)
-    assert req["messages"][0]["role"] == "system" and "Decision 1 of 5" in req["messages"][0]["content"]
+    assert req["messages"][0]["role"] == "system" and "Decision" not in req["messages"][0]["content"]   # constant, cacheable prefix
+    assert req["messages"][-1]["role"] == "user" and "Decision 1 of 5" in req["messages"][-1]["content"]
 
 
 def test_greeting_needs_no_tools(server, tmp_path):
@@ -404,7 +405,8 @@ def test_clarification_then_continuation_keeps_the_counter(server, tmp_path):
     r2 = agent.ask("BBB 2014J")
     assert r2.status == st.COMPLETED and r2.iterations == 3 and fake.count(ML_TOOL) == 1
     roles = [m["role"] for m in server.requests[1]["messages"]]
-    assert roles[-3:] == ["assistant", "tool", "user"]                     # question, its result, then the student's reply
+    assert roles[-4:-1] == ["assistant", "tool", "user"]                   # question, its result, then the student's reply
+    assert roles[-1] == "user" and "Decision 2 of 5" in server.requests[1]["messages"][-1]["content"]   # trailing agent note
 
 
 def test_five_decisions_then_a_forced_answer_without_tools(server, tmp_path):

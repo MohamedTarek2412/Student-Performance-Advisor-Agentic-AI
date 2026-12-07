@@ -38,6 +38,20 @@ def _ok(rec: dict[str, Any]) -> bool:
     return rec["result"]["status"] == "ok"
 
 
+def _supports(rec: dict[str, Any]) -> bool:
+    """A successful call that actually yields evidence: a document search that found nothing relevant does not."""
+    if not _ok(rec):
+        return False
+    if rec["tool"] == RAG_TOOL:
+        return bool((rec["result"]["data"] or {}).get("sufficient", True))
+    return True
+
+
+def _snippet(text: str, limit: int = 220) -> str:
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[:limit].rsplit(" ", 1)[0] + " ..."
+
+
 def _graph_line(rec: dict[str, Any]) -> str | None:
     d = rec["result"]["data"] or {}
     qt = rec["args"].get("query_type")
@@ -87,7 +101,8 @@ def evidence_lines(results: list[dict[str, Any]]) -> list[str]:
                 seen.add(cid)
                 page = f", page {r['page']}" if r.get("page") is not None else ""
                 title = f" - {r['title']}" if r.get("title") else ""
-                lines.append(f"Document: {r['source']}{page}{title} (passage {cid}, similarity {r['similarity']})")
+                lines.append(f"Document: {r['source']}{page}{title} (passage {cid}, similarity {r['similarity']}): "
+                             f"\"{_snippet(r.get('text'))}\"")
         elif rec["tool"] == GRAPH_TOOL:
             line = _graph_line(rec)
             if line:
@@ -95,6 +110,8 @@ def evidence_lines(results: list[dict[str, Any]]) -> list[str]:
         elif rec["tool"] == ML_TOOL:
             lines.append(f"Prediction ({d['scenario']} scenario, day {d['prediction_day']}): "
                          f"{d['predicted_future_assessment_performance']} / 100 - an estimate, not an actual result")
+            used = ", ".join(f"{k}={v}" for k, v in (d.get("inputs_used") or {}).items())
+            lines.append(f"Prediction inputs actually used: {used}")
     return lines
 
 
@@ -130,17 +147,26 @@ def note_lines(state: AgentState, limit_reached: bool, answer: str = "") -> list
         notes.append(PREDICTION_SCOPE)
         notes.append(d.get("confidence_note", ""))
         notes += [f"Warning: {w}" for w in d.get("warnings", [])]
+        if d.get("imputed_fields"):
+            notes.append("Not provided, so filled by the model's preprocessing with typical training values: "
+                         + ", ".join(d["imputed_fields"]) + ". Required fields are never defaulted.")
     if any(r["tool"] == GRAPH_TOOL and _ok(r) for r in results):
         notes.append(SAMPLE_GRAPH)
-    if any(r["tool"] == RAG_TOOL and _ok(r) for r in results):
+    if any(r["tool"] == RAG_TOOL and _supports(r) for r in results):
         notes.append(SAMPLE_DOCS)
+    for r in results:
+        if r["tool"] == RAG_TOOL and _ok(r) and not _supports(r):
+            d = r["result"]["data"] or {}
+            notes.append(f"Document search found no passage relevant enough (best similarity {d.get('best_similarity')}, "
+                         f"threshold {d.get('min_similarity')}): the knowledge base does not appear to contain information "
+                         "on this question, and the passages that were retrieved are not used as evidence.")
     for idx, r in enumerate(results):
         if not _ok(r):
             label = {ML_TOOL: "Prediction", RAG_TOOL: "Document search", GRAPH_TOOL: "Knowledge-graph query"}.get(r["tool"], r["tool"])
             retried = any(_ok(later) and later["tool"] == r["tool"] for later in results[idx + 1:])
             tail = "a later call to the same tool succeeded." if retried else "no result from it was used."
             notes.append(f"{label} failed ({r['result']['error']}); {tail}")
-    if results and not any(_ok(r) for r in results):
+    if results and not any(_supports(r) for r in results):
         notes.append(NO_EVIDENCE)
     elif results:
         notes.append(WORDING_NOTE)

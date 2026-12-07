@@ -127,3 +127,69 @@ def test_non_dict_input_and_unknown_scenario_are_errors():
 def test_a_missing_model_directory_is_reported_not_raised(tmp_path):
     r = ml.predict_future_assessment({"code_module": "BBB", "code_presentation": "2014J"}, model_dir=tmp_path)
     assert r["status"] == "error" and r["error"].startswith("model_not_trained") and "train_oulad_model.py" in r["error"]
+
+
+# ============================================================ required vs optional vs defaulted (REAL shipped model)
+REQUIRED_EARLY = {"code_module", "code_presentation"}
+
+
+def test_only_the_two_required_fields_are_enough_and_the_rest_is_reported_as_filled_in(course):
+    d = ml.predict_future_assessment(dict(course), model_dir=MODEL_DIR)["data"]
+    assert d["required_fields"] == ["code_module", "code_presentation"]
+    assert set(d["inputs_used"]) == REQUIRED_EARLY                        # nothing was added to what the student gave
+    assert d["optional_fields_provided"] == []
+    for field in ("gender", "region", "highest_education", "imd_band", "age_band", "disability", "num_of_prev_attempts",
+                  "studied_credits", "date_registration", "clicks_prestart", "active_days_prestart"):
+        assert field in d["imputed_fields"], field
+    assert d["imputed_fields"] == d["optional_fields_not_provided"]       # same list under the older name
+    assert "never defaulted" in d["imputation_note"] and "median" in d["imputation_note"]
+
+
+def test_provided_optional_fields_are_used_exactly_and_are_not_reported_as_filled_in(course):
+    given = {**course, "gender": "M", "age_band": "0-35", "region": "East Anglian Region", "highest_education": "A Level or Equivalent",
+             "imd_band": "0-10%", "disability": "N", "num_of_prev_attempts": 0, "studied_credits": 60}
+    d = ml.predict_future_assessment(given, model_dir=MODEL_DIR)["data"]
+    assert d["inputs_used"] == {**{k: v for k, v in given.items() if not isinstance(v, int)}, "num_of_prev_attempts": 0.0, "studied_credits": 60.0}
+    assert sorted(d["optional_fields_provided"]) == sorted(set(given) - REQUIRED_EARLY)
+    assert not {"gender", "region", "studied_credits"} & set(d["imputed_fields"])
+    alone = ml.predict_future_assessment(dict(course), model_dir=MODEL_DIR)["data"]["predicted_future_assessment_performance"]
+    assert 0 <= alone <= 100 and 0 <= d["predicted_future_assessment_performance"] <= 100
+
+
+def test_a_required_field_is_never_defaulted(course):
+    r = ml.predict_future_assessment({"code_module": course["code_module"], "gender": "M"}, model_dir=MODEL_DIR)
+    assert r["status"] == "error" and r["error"].startswith("missing_fields") and "code_presentation" in r["error"] and r["data"] is None
+
+
+def test_invalid_values_are_named_not_replaced(course):
+    r = ml.predict_future_assessment({**course, "gender": "Unknown", "studied_credits": -500, "imd_band": "Invalid"}, model_dir=MODEL_DIR)
+    assert r["status"] == "error" and r["error"].startswith("invalid_values")
+    for field in ("gender", "studied_credits", "imd_band"):
+        assert field in r["error"]
+
+
+def test_the_model_file_is_loaded_once_and_reloaded_when_it_changes(tmp_path):
+    import shutil
+    import time as _t
+    src = ml.model_path("early", MODEL_DIR)
+    copy = tmp_path / "oulad_early.joblib"
+    shutil.copy(src, copy)
+    a, b = ml.load_model(copy), ml.load_model(copy)
+    assert a is b                                                         # cached: no second disk read
+    _t.sleep(0.02)
+    shutil.copy(ml.model_path("midterm", MODEL_DIR), copy)               # a different file with the same name
+    assert ml.load_model(copy) is not a and ml.load_model(copy)["scenario"] == "midterm"      # never stale
+
+
+# ============================================================ through the agent (SCRIPTED LLM, REAL shipped model)
+def test_the_answer_lists_the_inputs_used_and_the_fields_that_were_filled_in(tmp_path):
+    from src.agent import AdvisorAgent
+    from src.agent.tools import ML_TOOL, build_tools
+    from tests.agent_helpers import ScriptedLLM, call, say
+    llm = ScriptedLLM([call((ML_TOOL, {"code_module": "BBB", "code_presentation": "2014J"})), say("About 73.")])
+    agent = AdvisorAgent(llm=llm, tools=build_tools(), log_path=tmp_path / "log.jsonl")
+    r = agent.ask("I am in module BBB, presentation 2014J. Predict my performance.")
+    assert "Prediction inputs actually used: code_module=BBB, code_presentation=2014J" in r.response
+    assert "Not provided, so filled by the model's preprocessing with typical training values:" in r.response
+    assert "gender" in r.response and "Required fields are never defaulted" in r.response
+    assert "not a final course grade" in r.response

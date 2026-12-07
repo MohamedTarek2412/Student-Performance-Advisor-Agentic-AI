@@ -7,6 +7,8 @@ and errors (never passwords, API keys or stack traces).
 """
 from __future__ import annotations
 
+import threading
+import time
 from pathlib import Path
 from typing import Any, MutableMapping
 
@@ -86,10 +88,63 @@ def build_agent() -> tuple[AdvisorAgent | None, str | None]:
         return None, "The advisor could not start because of an unexpected problem. Check the terminal log for details."
 
 
-def ensure_agent(ss: MutableMapping[str, Any]) -> Any:
-    """The session's agent (created once; one conversation per browser session)."""
+_PREWARM_LOCK = threading.Lock()
+_PREWARM = {"started": False, "result": None}
+
+
+def prewarm_resources(agent: Any) -> bool:
+    """Once per server process, in a background thread: load the prediction models, connect to Neo4j, load the embedding
+    model and let the language model process its constant prompt. Everything here is shared by all sessions and only
+    read afterwards, and nothing is stored per user, so sessions stay isolated. A failure is recorded, never raised: the
+    real request then reports it in the normal way. Returns True if this call started the warm-up."""
+    with _PREWARM_LOCK:
+        if _PREWARM["started"]:
+            return False
+        _PREWARM["started"] = True
+
+    def work() -> None:
+        steps: dict[str, Any] = {}
+        t0 = time.time()
+        for name, fn in (("ml_models", _warm_ml), ("neo4j", _warm_neo4j), ("embedding_model", _warm_embedder),
+                         ("language_model", lambda: agent.warm_up())):
+            t = time.time()
+            try:
+                fn()
+                steps[name] = {"ok": True, "seconds": round(time.time() - t, 1)}
+            except Exception as exc:
+                steps[name] = {"ok": False, "seconds": round(time.time() - t, 1), "error": type(exc).__name__}
+        _PREWARM["result"] = {"seconds": round(time.time() - t0, 1), "steps": steps}
+        logger.info("prewarm finished: %s", _PREWARM["result"])
+
+    threading.Thread(target=work, name="prewarm", daemon=True).start()
+    return True
+
+
+def _warm_ml() -> None:
+    from src.tools import oulad_ml_tool
+    for scenario in ("early", "midterm"):
+        path = oulad_ml_tool.model_path(scenario)
+        if path.exists():
+            oulad_ml_tool.load_model(path)
+
+
+def _warm_neo4j() -> None:
+    from src.tools import graph_tool
+    graph_tool.get_driver(graph_tool.Neo4jSettings.from_config())
+
+
+def _warm_embedder() -> None:
+    from src.tools import rag_tool
+    rag_tool.default_embedder()(["warm up"])
+
+
+def ensure_agent(ss: MutableMapping[str, Any], prewarm: bool = False) -> Any:
+    """The session's agent (created once; one conversation per browser session). `prewarm=True` (the app) also starts
+    the shared, once-per-process resource warm-up."""
     if ss.get("agent") is None and not ss.get("startup_error"):
         ss["agent"], ss["startup_error"] = build_agent()
+        if prewarm and ss["agent"] is not None:
+            prewarm_resources(ss["agent"])
     return ss.get("agent")
 
 

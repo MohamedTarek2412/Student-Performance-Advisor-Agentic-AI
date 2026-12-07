@@ -105,7 +105,7 @@ def render_sidebar(ss, pending: bool) -> None:
 def main() -> None:
     ss = st.session_state
     ui.init_state(ss)
-    agent = ui.ensure_agent(ss)
+    agent = ui.ensure_agent(ss, prewarm=True)
     pending = bool(ss["pending_input"])
     render_sidebar(ss, pending)
 

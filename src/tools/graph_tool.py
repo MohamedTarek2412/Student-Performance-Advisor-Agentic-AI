@@ -38,7 +38,7 @@ from typing import Any, Callable
 from neo4j import Driver, GraphDatabase, NotificationDisabledClassification, RoutingControl
 from neo4j.exceptions import AuthError, ConfigurationError, Neo4jError, ServiceUnavailable, SessionExpired
 
-from src import config
+from src import config, timing
 from src.logging_utils import get_logger
 from src.schemas import ToolResult, error, ok
 
@@ -184,11 +184,13 @@ def tool(fn: Callable[..., ToolResult]) -> Callable[..., ToolResult]:
 # ----------------------------------------------------------------------------- query helpers
 def _read(settings: Neo4jSettings, query: str, params: dict[str, Any]) -> list[dict[str, Any]]:
     drv = get_driver(settings)
-    try:
-        records, _, _ = drv.execute_query(query, params, database_=settings.database,
-                                          routing_=RoutingControl.READ)
-    except Exception as exc:
-        raise _map_exception(exc, settings) from exc
+    with timing.span("neo4j.query") as detail:
+        try:
+            records, _, _ = drv.execute_query(query, params, database_=settings.database,
+                                              routing_=RoutingControl.READ)
+        except Exception as exc:
+            raise _map_exception(exc, settings) from exc
+        detail["rows"] = len(records)
     return [r.data() for r in records]
 
 
@@ -542,6 +544,31 @@ def find_topics_covered(name: str, limit: int = 100, namespace: str | None = Non
         out["subjects"] = [r["name"] for r in _read(s, Q_COURSE_SUBJECTS, {"uid": node["uid"]})]
     logger.info("covered %s=%r -> %d topics", kind, node["name"], len(rows))
     return ok(out)
+
+
+Q_DIRECT_PREREQUISITES = """
+MATCH (t:Topic {namespace: $ns}) WHERE t.id IN $ids
+OPTIONAL MATCH (p:Topic {namespace: $ns})-[:PREREQUISITE_OF]->(t)
+WITH t, p ORDER BY p.name
+RETURN t.id AS id, t.name AS topic, collect(p.name) AS requires
+"""
+
+
+@tool
+def find_direct_prerequisites(topic_ids: list[str], namespace: str | None = None,
+                              settings: Neo4jSettings | None = None) -> ToolResult:
+    """Direct prerequisites (distance 1) of several topics, given by id, in ONE query.
+    Returns `edges` in the order of `topic_ids`: [{topic, requires: [names]}] for every topic that has at least one
+    prerequisite; unknown ids are ignored. Used to add relationships to the topic list of a subject or course."""
+    if not isinstance(topic_ids, list) or not all(isinstance(i, str) and i.strip() for i in topic_ids):
+        raise GraphError("invalid_topic_ids", "topic_ids must be a list of non-empty strings")
+    ns = _ns(namespace)
+    s = settings or Neo4jSettings.from_config()
+    rows = _read(s, Q_DIRECT_PREREQUISITES, {"ns": ns, "ids": topic_ids[:MAX_SCOPE_LIMIT]}) if topic_ids else []
+    by_id = {r["id"]: r for r in rows}
+    edges = [{"topic": by_id[i]["topic"], "requires": by_id[i]["requires"]}
+             for i in topic_ids if i in by_id and by_id[i]["requires"]]
+    return ok({"n_topics": len(rows), "edges": edges})
 
 
 @tool

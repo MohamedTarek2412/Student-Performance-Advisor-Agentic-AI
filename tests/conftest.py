@@ -62,6 +62,8 @@ def _hermetic_llm_settings(monkeypatch):
     monkeypatch.setattr(config, "GOOGLE_API_KEY", "")
     monkeypatch.setattr(config, "OLLAMA_BASE_URL", "")     # an Ollama client cannot be built unless a test asks for it
     monkeypatch.setattr(config, "OLLAMA_MODEL", "")
+    monkeypatch.setattr(config, "OLLAMA_KEEP_ALIVE", "30m")   # a developer's .env must not change what the tests expect
+    monkeypatch.setattr(config, "RAG_MIN_SIMILARITY", "")
 
 
 # ----------------------------------------------------------------------------- report: real vs simulated
@@ -71,8 +73,9 @@ def _hermetic_llm_settings(monkeypatch):
 #   mixed      real tool code wired to a synthetic model, a fake embedder or a scripted LLM
 #   offline    real tool code on its validation / error paths; no service or model is needed (not live evidence)
 REAL_MODULES = {"test_shipped_models", "test_chroma_rebuild"}
-SIMULATED_MODULES = {"test_agent", "test_agent_reliability", "test_grounding", "test_llm_providers", "test_ollama_provider"}
-MIXED_MODULES = {"test_agent_integration", "test_oulad_ml_tool", "test_rag_tool"}
+SIMULATED_MODULES = {"test_agent", "test_agent_reliability", "test_grounding", "test_llm_providers", "test_ollama_provider",
+                     "test_timing_and_performance"}
+MIXED_MODULES = {"test_agent_integration", "test_oulad_ml_tool", "test_rag_tool", "test_rag_relevance"}
 GRAPH_MODULE = "test_graph_tool"          # real only for the tests that use the live database (below)
 CATEGORIES = ("real", "simulated", "mixed", "offline")
 

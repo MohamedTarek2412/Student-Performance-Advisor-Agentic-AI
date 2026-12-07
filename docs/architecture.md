@@ -64,6 +64,7 @@ flowchart TD
     D -- "limit_reached<br/>(blocked, no LLM call)" --> F
     D -- "llm_error" --> E([END: status = error])
     X -- "iteration &lt; 5" --> D
+    X -- "every call failed: unknown topic<br/>with similar names (iteration &lt; 5)" --> C
     X -- "iteration = 5" --> F
     C --> E2([END: wait for the student])
     E2 -. "student's reply: same run_id,<br/>iteration and retry_count carried over" .-> D
@@ -77,11 +78,15 @@ The conditional edges are `route_after_decide` (from `decide`) and `route_after_
 | Node | Calls the LLM? | Does |
 |---|---|---|
 | `decide` | yes (tools bound) | Increments `iteration`, asks the model for a decision, parses tool calls (at most 4 per decision; `ask_user` is ignored if tools are also requested), logs the decision. Chooses one of five outcomes: call tools, ask the student, final answer, **retry**, or (never calling the model) limit blocked. Refuses to run once `iteration >= max_iterations`. |
-| `execute_tools` | no | Validates arguments (a bad call returns a structured `invalid_arguments` error with the missing/invalid/unknown fields and a valid example, and the tool never runs), blocks invented prediction inputs (grounded only in the student's own messages, never in agent notes), runs the adapters, never raises (errors become `{status:"error"}` results), appends a `ToolMessage` for every call, logs each call. |
+| `execute_tools` | no | Runs the calls of one decision **in parallel threads** (they are independent; results keep the order of the calls). Validates arguments (a bad call returns a structured `invalid_arguments` error with the missing/invalid/unknown fields and a valid example, and the tool never runs), blocks invented prediction inputs (grounded only in the student's own messages, never in agent notes), runs the adapters, never raises (errors become `{status:"error"}` results), appends a `ToolMessage` for every call, logs each call. |
 | `clarify` | no | Ends the run with the question; every `ask_user` call still gets a tool result so the message history stays valid. |
 | `finalize` | only to compose a forced answer | Uses the model's draft answer, or composes one (no tools bound) when the limit was hit or the draft was empty; always appends code-built **Evidence** and **Notes**. |
 
-**State** (`src/agent/state.py`, `AgentState`, a `TypedDict`): `run_id`, `user_request`, `messages`, `iteration`, `max_iterations`, `selected_action`, `pending_tool_calls`, `ignored_calls`, `tool_results` (full envelopes), `clarification`, `draft_answer`, **`retry_count`** (nudges used, maximum 2), `final_response`, `status` (`running | needs_clarification | completed | limit_reached | error`), `execution_log`, `errors`.
+**State** (`src/agent/state.py`, `AgentState`, a `TypedDict`): `run_id`, `user_request`, `messages`, `iteration`, `max_iterations`, `selected_action`, `pending_tool_calls`, `ignored_calls`, `tool_results` (full envelopes), `clarification`, `draft_answer`, **`retry_count`** (nudges used, maximum 2), `final_response`, `status` (`running | needs_clarification | completed | limit_reached | error`), `execution_log`, `timings` (spans: operation, start, end, duration in ms, success), `errors`.
+
+**Unknown topic.** If every call of a decision failed because the graph has no such topic but offered similar names, `execute_tools` sets a clarification question and the router sends the run to `clarify` (`_unknown_topic_question`): similar names are only similar spellings, not prerequisites or alternatives, so the student chooses. The reply resumes the same run.
+
+**Constant system prompt.** The system prompt is identical for every decision; the "Decision i of 5 / LAST decision" note is the last message (`prompts.decision_note`). The model server then reuses the already processed prompt prefix (system prompt, tool definitions, earlier messages) and only processes new tokens; a note inside the system prompt used to invalidate that cache at every decision (measured in `docs/performance.md`).
 
 **Retry self-loop.** If the model answers in prose right after a failed tool call that it could fix (`invalid_arguments`, `unknown_tool`, a bad `top_k`, ...) or that needs the student (`missing_fields`, `ungrounded_arguments`), `decide` appends a short note (marked `agent_note`, never treated as the student's words or as evidence), sets `selected_action = retry`, increments `retry_count` and the router sends the run back to `decide`. At most `MAX_TOOL_RETRIES = 2` nudges per request, none at decision 5, and never for infrastructure errors or "not found" results (`_retry_note`, `route_after_decide`).
 
@@ -112,6 +117,10 @@ sequenceDiagram
 - Ending early is normal: a `final_answer` (or `ask_user`) decision leaves the loop at any iteration.
 - A clarification ends the run. The student's reply resumes the **same** request with `iteration` carried over, so questions cannot loop; a reply that arrives when `iteration` is already 5 goes straight to the forced answer (`::test_clarification_cannot_loop_forever`).
 
+## 3b. Timing instrumentation
+
+Every request records spans (`src/timing.py`): `request.init`, `llm.decision` / `llm.compose` (with Ollama's own numbers: load, prompt tokens and processing time, generated tokens and time, tokens per second), `agent.execute_tools` and one `tool.<name>` per call (parallel calls overlap), `neo4j.query`, `embedding.generate`, `chroma.open_collection`, `chroma.retrieve`, `ml.model_load`, `ml.predict`, `agent.finalize` and `request.total`. Each span has its start, end, duration in milliseconds, success flag and the run id. They are returned in `AgentResult.timings` / `timing_summary` and appended, one line per request, to `logs/agent_timings.jsonl` (separate from the iteration log). No prompts, answers or reasoning are stored.
+
 ## 4. Grounding of final answers
 
 ```mermaid
@@ -134,6 +143,8 @@ The model writes the wording; **code** appends Evidence and Notes from the real 
 - When tools ran but none succeeded, Notes say that nothing in the answer is backed by tool evidence. When some succeeded, Notes say that only the Evidence section comes from tools and the rest is the assistant's wording (general advice is not a retrieved finding). A conversation without tools gets no such notes.
 - `unsupported_claims` flags a "N out of 100" value that no successful prediction contains (and that the student did not state) and a document file name that no successful search returned. The check is a heuristic on the wording, not a proof of correctness.
 - The prompt asks the model to start advice that no tool returned with "General advice (not from the documents):".
+- A document search always returns the nearest passages, so each passage is checked against the relevance threshold calibrated for the embedding model (`rag_tool.CALIBRATED_MIN_SIMILARITY`, evaluated in `tests/test_rag_relevance.py`). Passages below it are not evidence; when nothing reaches it the answer says the knowledge base does not contain the information.
+- The prediction evidence lists the inputs actually used, and the Notes list the optional fields that were not provided and therefore filled by the model's preprocessing with typical training values. Required fields are never defaulted.
 - Prediction arguments that cannot come from the student's own messages are blocked before the ML tool runs (`src/agent/tools.py::ungrounded_ml_args`).
 
 ## 5. Streamlit interaction

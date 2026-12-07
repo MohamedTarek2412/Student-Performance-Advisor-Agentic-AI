@@ -627,3 +627,37 @@ def test_all_results_use_the_standard_envelope(ns):
     for r in bad_results:
         assert set(r) == {"status", "data", "error"} and r["status"] == "error"
         assert isinstance(r["error"], str) and re.match(r"^[a-z_]+: ", r["error"])
+
+
+# ============================================================ one-query prerequisite edges (REAL Neo4j)
+@needs_db
+def test_direct_prerequisites_for_many_topics_use_exactly_one_query(ns, monkeypatch):
+    topics = g.find_topics_covered("Python Programming", namespace=ns)["data"]["topics"]
+    ids = [t["id"] for t in topics]
+    seen: list[str] = []
+    real_read = g._read
+    monkeypatch.setattr(g, "_read", lambda s, q, p: (seen.append(q), real_read(s, q, p))[1])
+    r = g.find_direct_prerequisites(ids, namespace=ns)
+    assert r["status"] == "ok" and len(seen) == 1                    # no N+1: one Cypher round trip for every topic
+    edges = {e["topic"]: e["requires"] for e in r["data"]["edges"]}
+    assert edges["Pandas DataFrames"] == ["NumPy Arrays"] and edges["Control Flow"] == ["Python Basics"]
+    assert "Python Basics" not in edges                              # a root topic has no prerequisite edge
+    assert edges["Functions and Modules"] == ["Control Flow", "Python Data Structures"]      # sorted by name
+
+
+@needs_db
+def test_direct_prerequisites_match_the_per_topic_traversal(ns):
+    """The one-query result equals what find_prerequisites(depth 1) reports for each topic (same relationships)."""
+    topics = g.find_topics_covered("Python Programming", namespace=ns)["data"]["topics"]
+    batch = {e["topic"]: e["requires"]
+             for e in g.find_direct_prerequisites([t["id"] for t in topics], namespace=ns)["data"]["edges"]}
+    for t in topics:
+        single = [p["name"] for p in g.find_prerequisites(t["name"], max_depth=1, namespace=ns)["data"]["prerequisites"]]
+        assert sorted(single) == batch.get(t["name"], [])
+
+
+def test_direct_prerequisites_validate_input_and_report_an_unavailable_database():
+    assert g.find_direct_prerequisites("not a list")["error"].startswith("invalid_topic_ids")
+    assert g.find_direct_prerequisites([""])["error"].startswith("invalid_topic_ids")
+    assert g.find_direct_prerequisites(["a"], settings=BAD)["error"].startswith("neo4j_unavailable")
+    assert g.find_direct_prerequisites([], settings=GOOD, namespace="no_such_ns")["status"] == "ok"      # nothing to look up

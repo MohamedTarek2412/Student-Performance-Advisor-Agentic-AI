@@ -47,6 +47,7 @@ class AgentState(TypedDict, total=False):
     final_response: str | None
     status: str                             # running | needs_clarification | completed | limit_reached | error
     execution_log: Annotated[list[dict[str, Any]], operator.add]
+    timings: Annotated[list[dict[str, Any]], operator.add]   # timing spans (src/timing.py): operation, start, end, duration_ms, success
     errors: Annotated[list[str], operator.add]
 
 
@@ -56,7 +57,7 @@ def initial_state(run_id: str, user_request: str, messages: list[BaseMessage],
         run_id=run_id, user_request=user_request, messages=messages, iteration=0,
         max_iterations=max_iterations, selected_action="", pending_tool_calls=[], ignored_calls=[],
         tool_results=[], clarification=None, draft_answer=None, retry_count=0, final_response=None,
-        status=RUNNING, execution_log=[], errors=[])
+        status=RUNNING, execution_log=[], timings=[], errors=[])
 
 
 def message_text(content: Any) -> str:

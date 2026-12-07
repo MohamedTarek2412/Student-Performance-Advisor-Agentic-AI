@@ -54,6 +54,11 @@ class ScriptedLLM:
         return len(self.plain_inputs)
 
 
+def without_notes(messages: list) -> list:
+    """The conversation as the model sees it, minus the agent's own notes (the per-decision note and retry nudges)."""
+    return [m for m in messages if not (getattr(m, "additional_kwargs", None) or {}).get("agent_note")]
+
+
 def call(*pairs: tuple[str, dict]) -> AIMessage:
     """One decision selecting one or more tools."""
     return AIMessage(content="", tool_calls=[{"name": n, "args": a, "id": f"call_{uuid.uuid4().hex[:8]}"} for n, a in pairs])

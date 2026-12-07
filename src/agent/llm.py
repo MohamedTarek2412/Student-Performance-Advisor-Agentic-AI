@@ -109,6 +109,16 @@ def _number(raw: Any, name: str, cast: Callable[[str], Any], lo: float, hi: floa
     return value
 
 
+def _keep_alive(raw: str) -> str | int:
+    """'30m' / '1h' / '-1' (forever) / '0' (unload at once) as Ollama expects them."""
+    text = str(raw or "").strip() or "30m"
+    if text.lstrip("-").isdigit():
+        return int(text)
+    if not re.fullmatch(r"\d+(\.\d+)?(ms|s|m|h)", text):
+        raise AgentConfigError(f"OLLAMA_KEEP_ALIVE must look like 30m, 1h, 90s or -1 (got {text!r}).")
+    return text
+
+
 def _build_ollama(model: str | None) -> Any:
     base = _ollama_url(config.OLLAMA_BASE_URL)
     name = _resolve_model("ollama", model)
@@ -128,8 +138,11 @@ def _build_ollama(model: str | None) -> Any:
                                    "run  python -m pip install -r requirements.txt") from exc
         # No GPU-specific options on purpose: Ollama picks CPU or GPU by itself. The client is created lazily,
         # so building it never contacts the server.
+        # keep_alive is sent with every request: without it the server unloads the model after its own default
+        # (5 minutes) and the next question pays the 20+ second reload plus the whole prompt again.
         return ChatOllama(model=name, base_url=base, temperature=temperature, num_ctx=num_ctx,
-                          num_predict=config.LLM_MAX_TOKENS, client_kwargs={"timeout": timeout})
+                          num_predict=config.LLM_MAX_TOKENS, keep_alive=_keep_alive(config.OLLAMA_KEEP_ALIVE),
+                          client_kwargs={"timeout": timeout})
     except AgentConfigError:
         raise
     except Exception as exc:

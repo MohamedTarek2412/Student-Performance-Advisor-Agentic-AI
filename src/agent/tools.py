@@ -198,17 +198,14 @@ def with_prerequisite_edges(res: ToolResult, kw: dict[str, Any]) -> ToolResult:
     """Add the DIRECT prerequisite relationships among the topics of a subject/course to a `topics_covered` result, so
     a learning order can be read from the graph itself. Each edge comes from a real `find_prerequisites` call."""
     data = dict(res["data"] or {})
-    topics = [t["name"] for t in data.get("topics", [])][:MAX_EDGE_TOPICS]
-    edges: list[dict[str, Any]] = []
-    complete = len(topics) == len(data.get("topics", []))
-    for topic in topics:
-        r = graph_tool.find_prerequisites(topic, max_depth=1, **kw)
-        if r["status"] != "ok":
-            complete = False
-            continue
-        needs = [p["name"] for p in (r["data"] or {}).get("prerequisites", [])]
-        if needs:
-            edges.append({"topic": topic, "requires": needs})
+    rows = data.get("topics", [])
+    ids = [t["id"] for t in rows if t.get("id")][:MAX_EDGE_TOPICS]
+    complete = len(ids) == len(rows)
+    r = graph_tool.find_direct_prerequisites(ids, **kw)            # ONE Cypher query for all topics (no N+1)
+    if r["status"] == "ok":
+        edges = (r["data"] or {}).get("edges", [])
+    else:
+        edges, complete = [], False
     data["prerequisite_edges"] = edges
     data["prerequisite_edges_complete"] = complete
     return {**res, "data": data}
@@ -333,7 +330,7 @@ def compact_for_llm(tool: str, result: ToolResult) -> str:
                 if isinstance(val, list) and val and isinstance(val[0], dict):
                     d[key] = [{k: v for k, v in row.items() if k != "description"} for row in val]
         elif tool == ML_TOOL:
-            d.pop("optional_fields_not_provided", None)
+            d.pop("optional_fields_not_provided", None)          # same as imputed_fields, which is kept
         view["data"] = d
     else:
         view["data"] = data

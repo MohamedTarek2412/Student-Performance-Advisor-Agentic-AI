@@ -34,7 +34,9 @@ def make(tmp_path, script, fake=None, **kw):
 
 
 def notes(messages):
-    return [m for m in messages if isinstance(m, HumanMessage) and is_agent_note(m)]
+    """The retry nudges in a decision's input (the per-decision note is not one)."""
+    return [m for m in messages if isinstance(m, HumanMessage) and is_agent_note(m)
+            and m.content in (RETRY_CORRECT_NOTE, RETRY_ASK_NOTE)]
 
 
 # ============================================================ 1. tool argument accuracy
@@ -352,17 +354,17 @@ def test_topics_covered_carries_the_direct_prerequisite_edges_between_its_topics
               {"id": "c", "name": "Functions", "difficulty": 2}]
     monkeypatch.setattr(graph_tool, "find_topics_covered", lambda *a, **k: ok(
         {"scope": {"type": "Subject", "name": "Python Programming"}, "n_results": 3, "topics": topics}))
-    needs = {"Python Basics": [], "Control Flow": ["Python Basics"], "Functions": ["Control Flow", "Python Basics"]}
     calls = []
-    def fake_prereq(name, max_depth=3, **k):
-        calls.append((name, max_depth))
-        return ok({"prerequisites": [{"name": n} for n in needs[name]]})
-    monkeypatch.setattr(graph_tool, "find_prerequisites", fake_prereq)
+    def fake_edges(ids, **k):
+        calls.append(list(ids))
+        return ok({"n_topics": 3, "edges": [{"topic": "Control Flow", "requires": ["Python Basics"]},
+                                            {"topic": "Functions", "requires": ["Control Flow", "Python Basics"]}]})
+    monkeypatch.setattr(graph_tool, "find_direct_prerequisites", fake_edges)
     r = run_tool(build_tools(), GRAPH_TOOL, {"query_type": "topics_covered", "name": "Python Programming"})
     assert r["status"] == "ok" and r["data"]["prerequisite_edges_complete"] is True
     assert r["data"]["prerequisite_edges"] == [{"topic": "Control Flow", "requires": ["Python Basics"]},
                                                {"topic": "Functions", "requires": ["Control Flow", "Python Basics"]}]
-    assert all(depth == 1 for _, depth in calls) and len(calls) == 3                 # direct edges only, one query per topic
+    assert calls == [["a", "b", "c"]]                                  # ONE call for all topics (no N+1)
     line = evidence_lines([{"iteration": 1, "tool": GRAPH_TOOL, "args": {"query_type": "topics_covered", "name": "Python Programming"},
                             "result": r}])[0]
     assert "Direct prerequisites among them: Control Flow requires Python Basics; Functions requires Control Flow, Python Basics" in line
@@ -372,6 +374,81 @@ def test_a_failing_edge_query_marks_the_edges_incomplete_instead_of_hiding_it(mo
     from src.tools import graph_tool
     monkeypatch.setattr(graph_tool, "find_topics_covered", lambda *a, **k: ok(
         {"scope": {"type": "Subject", "name": "S"}, "n_results": 1, "topics": [{"id": "a", "name": "A", "difficulty": 1}]}))
-    monkeypatch.setattr(graph_tool, "find_prerequisites", lambda *a, **k: error("neo4j_unavailable: down"))
+    monkeypatch.setattr(graph_tool, "find_direct_prerequisites", lambda *a, **k: error("neo4j_unavailable: down"))
     r = run_tool(build_tools(), GRAPH_TOOL, {"query_type": "topics_covered", "name": "S"})
     assert r["status"] == "ok" and r["data"]["prerequisite_edges"] == [] and r["data"]["prerequisite_edges_complete"] is False
+
+
+def test_more_topics_than_the_edge_limit_are_reported_as_incomplete(monkeypatch):
+    from src.agent.tools import MAX_EDGE_TOPICS
+    from src.tools import graph_tool
+    many = [{"id": f"t{i}", "name": f"T{i}", "difficulty": 1} for i in range(MAX_EDGE_TOPICS + 3)]
+    monkeypatch.setattr(graph_tool, "find_topics_covered", lambda *a, **k: ok(
+        {"scope": {"type": "Subject", "name": "Big"}, "n_results": len(many), "topics": many}))
+    seen = []
+    monkeypatch.setattr(graph_tool, "find_direct_prerequisites", lambda ids, **k: (seen.append(len(ids)), ok({"edges": []}))[1])
+    r = run_tool(build_tools(), GRAPH_TOOL, {"query_type": "topics_covered", "name": "Big"})
+    assert seen == [MAX_EDGE_TOPICS] and r["data"]["prerequisite_edges_complete"] is False
+
+
+# ============================================================ unknown topic with similar names -> ask the student (SIMULATED graph)
+def not_found(query="Mathematics", suggestions=("Matrices", "Python Basics")):
+    msg = f"topic_not_found: no topic named '{query}' in the graph; did you mean: {', '.join(suggestions)}?"
+    return {"status": "error", "data": {"query": query, "suggestions": list(suggestions)}, "error": msg}
+
+
+def test_an_unknown_topic_with_similar_names_is_put_to_the_student_not_guessed(tmp_path):
+    fake = FakeTools(graph=lambda a: not_found())
+    agent, llm, _ = make(tmp_path, [call((GRAPH_TOOL, {"query_type": "prerequisites", "name": "Mathematics"}))], fake)
+    r = agent.ask("What should I learn before Mathematics?")
+    assert r.status == st.NEEDS_CLARIFICATION and r.iterations == 1 and llm.n_decisions == 1      # no second model call
+    assert "'Mathematics'" in r.response and "Matrices" in r.response and "Python Basics" in r.response
+    assert "similar spellings and may not be what you mean" in r.response
+    assert "prerequisite" not in r.response.lower()                    # the suggestions are not presented as prerequisites
+    assert [e["action"] for e in r.log] == ["decide", "tool_call", "ask_user"]
+    assert r.state["tool_results"][0]["result"]["status"] == "error"   # the failure stays a failure, never evidence
+
+
+def test_the_reply_to_an_unknown_topic_question_resumes_the_same_run(tmp_path):
+    calls = iter([not_found(), graph_ok()])
+    fake = FakeTools(graph=lambda a: next(calls))
+    agent, llm, _ = make(tmp_path, [call((GRAPH_TOOL, {"query_type": "prerequisites", "name": "Mathematics"})),
+                                    call((GRAPH_TOOL, {"query_type": "prerequisites", "name": "Machine Learning Concepts"})),
+                                    say("Learn NumPy and Pandas first.")], fake)
+    r1 = agent.ask("What should I learn before Mathematics?")
+    run_id = r1.state["run_id"]
+    r2 = agent.ask("I mean Machine Learning Concepts")
+    assert r2.status == st.COMPLETED and r2.state["run_id"] == run_id and r2.iterations == 3     # counter carried over
+    assert "NumPy Arrays" in r2.response and fake.count(GRAPH_TOOL) == 2
+
+
+def test_no_question_is_asked_without_similar_names(tmp_path):
+    fake = FakeTools(graph=lambda a: {"status": "error", "data": None, "error": "topic_not_found: no topic named 'x'"})
+    agent, _, _ = make(tmp_path, [call((GRAPH_TOOL, {"query_type": "prerequisites", "name": "x"})), say("The graph has no such topic.")], fake)
+    r = agent.ask("prerequisites of x")
+    assert r.status == st.COMPLETED and r.iterations == 2
+
+
+def test_no_question_when_another_tool_succeeded_in_the_same_decision(tmp_path):
+    fake = FakeTools(graph=lambda a: not_found())
+    agent, _, _ = make(tmp_path, [call((GRAPH_TOOL, {"query_type": "prerequisites", "name": "Mathematics"}), (RAG_TOOL, RAG_ARGS)),
+                                  say("Only the documents answered.")], fake)
+    r = agent.ask("Mathematics prerequisites and study tips")
+    assert r.status == st.COMPLETED and r.iterations == 2 and "Document:" in r.response
+
+
+def test_at_the_decision_limit_the_forced_answer_is_used_instead_of_a_question(tmp_path):
+    fake = FakeTools(graph=lambda a: not_found())
+    script = [call((RAG_TOOL, RAG_ARGS))] * 4 + [call((GRAPH_TOOL, {"query_type": "prerequisites", "name": "Mathematics"}))]
+    agent, llm, _ = make(tmp_path, script, fake)
+    llm.plain_script = [say("Could not finish.")]
+    r = agent.ask("x")
+    assert r.status == st.LIMIT_REACHED and r.iterations == 5
+
+
+def test_several_unknown_topics_in_one_decision_give_one_question_naming_all(tmp_path):
+    fake = FakeTools(graph=lambda a: not_found(a["name"], ("Matrices",)))
+    agent, _, _ = make(tmp_path, [call((GRAPH_TOOL, {"query_type": "prerequisites", "name": "Mathematics"}),
+                                       (GRAPH_TOOL, {"query_type": "dependents", "name": "Algebra II"}))], fake)
+    r = agent.ask("Mathematics and Algebra II")
+    assert r.status == st.NEEDS_CLARIFICATION and "'Mathematics', 'Algebra II'" in r.response and r.response.count("Matrices") == 1

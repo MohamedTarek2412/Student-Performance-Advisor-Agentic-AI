@@ -168,10 +168,11 @@ def test_every_graph_query_type_works_through_the_agent(real, tmp_path, args, ex
 
 @needs_neo4j
 def test_unknown_topic_error_and_suggestions_reach_the_model(real, tmp_path):
-    agent, llm = make(real, tmp_path, [call((GRAPH_TOOL, {"query_type": "prerequisites", "name": "Machine Learning Concept"})), say("maybe Concepts")])
+    agent, llm = make(real, tmp_path, [call((GRAPH_TOOL, {"query_type": "prerequisites", "name": "Machine Learning Concept"}))])
     r = agent.ask("prerequisites of Machine Learning Concept")
-    fed = [m for m in llm.decision_inputs[1] if m.type == "tool"][0]
+    fed = [m for m in r.state["messages"] if m.type == "tool"][0]              # the real structured error from Neo4j
     assert "did you mean" in json.loads(fed.content)["error"] and "Machine Learning Concepts" in fed.content
+    assert r.status == st.NEEDS_CLARIFICATION and "Machine Learning Concepts" in r.response     # and the student is asked
 
 
 def test_unavailable_neo4j_does_not_stop_the_other_tools(real, tmp_path):
