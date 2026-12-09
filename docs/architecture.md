@@ -7,44 +7,55 @@ Diagrams use [Mermaid](https://mermaid.js.org) (rendered by GitHub, VS Code and 
 ```mermaid
 flowchart TB
     student([Student])
+
     subgraph ui["User interfaces"]
         app["app.py - Streamlit chat<br/>(src/ui/logic.py: state, submit protocol,<br/>result and error presentation)"]
         cli["scripts/chat_agent.py - CLI<br/>(src/agent/cli.py)"]
     end
+
     subgraph agent["LangGraph agent - src/agent/"]
-        graph["AdvisorAgent / StateGraph<br/>(graph.py, state.py)"]
+        agent_graph["AdvisorAgent / StateGraph<br/>(graph.py, state.py)"]
         llm["LLM via LangChain: Ollama (default, local),<br/>Anthropic or Gemini (optional)<br/>(llm.py, prompts.py)<br/>provider set by LLM_PROVIDER"]
         adapters["Tool adapters + argument schemas<br/>(tools.py)"]
         final["Evidence and caveat assembly<br/>(final.py)"]
         log[("logs/agent_runs.jsonl<br/>structured execution log")]
     end
+
     subgraph tools["Independent tools - src/tools/ (no LangGraph dependency)"]
         ml["ML regression<br/>oulad_ml_tool.py + oulad_data.py"]
         rag["ChromaDB RAG<br/>rag_tool.py + rag_loader.py"]
         kg["Neo4j knowledge graph<br/>graph_tool.py"]
     end
+
     subgraph stores["Storage"]
         models[("models/<br/>oulad_early.joblib<br/>oulad_midterm.joblib<br/>oulad_metrics.json")]
         chroma[("chroma_db/<br/>collection educational_docs")]
         neo[("Neo4j container<br/>docker-compose.yml<br/>namespace edu_sample")]
         oll[("Ollama container (optional profile)<br/>docker-compose.yml, volume ollama_data<br/>model qwen2.5:3b, port 11434")]
     end
+
     llm -. "HTTP, local" .-> oll
+
     data1["data/raw/oulad/ (OULAD CSVs)"] -. "scripts/train_oulad_model.py" .-> models
     data2["data/docs/ (sample documents)"] -. "scripts/ingest_docs.py" .-> chroma
     data3["data/graph/sample_graph.cypher"] -. "scripts/seed_graph.py" .-> neo
 
     student --> app
     student --> cli
-    app --> graph
-    cli --> graph
-    graph <--> llm
-    graph --> adapters
+
+    app --> agent_graph
+    cli --> agent_graph
+
+    agent_graph <--> llm
+    agent_graph --> adapters
+
     adapters --> ml
     adapters --> rag
     adapters --> kg
-    graph --> final
-    graph --> log
+
+    agent_graph --> final
+    agent_graph --> log
+
     ml --> models
     rag --> chroma
     kg --> neo
