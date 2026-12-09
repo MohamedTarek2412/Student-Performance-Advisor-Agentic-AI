@@ -661,3 +661,52 @@ def test_direct_prerequisites_validate_input_and_report_an_unavailable_database(
     assert g.find_direct_prerequisites([""])["error"].startswith("invalid_topic_ids")
     assert g.find_direct_prerequisites(["a"], settings=BAD)["error"].startswith("neo4j_unavailable")
     assert g.find_direct_prerequisites([], settings=GOOD, namespace="no_such_ns")["status"] == "ok"      # nothing to look up
+
+
+# ============================================================ "the topic exists" is stated explicitly (REAL Neo4j unless noted)
+@needs_db
+def test_a_topic_without_prerequisites_is_reported_as_found(ns):
+    r = g.find_prerequisites("Python Basics", namespace=ns)
+    d = r["data"]
+    assert r["status"] == "ok" and d["topic"]["name"] == "Python Basics" and d["n_results"] == 0 and d["prerequisites"] == []
+    assert d["topic_found"] is True
+    assert d["topic_note"] == "The topic 'Python Basics' exists in the graph. No prerequisite relationships were returned within depth 3."
+
+
+@needs_db
+def test_a_topic_with_prerequisites_is_reported_as_found_with_their_count(ns):
+    d = g.find_prerequisites("Machine Learning Concepts", namespace=ns)["data"]
+    assert d["topic_found"] is True and d["n_results"] == len(d["prerequisites"]) > 0
+    assert d["topic_note"] == f"The topic 'Machine Learning Concepts' exists in the graph; {d['n_results']} prerequisite relationships returned within depth 3."
+
+
+@needs_db
+@pytest.mark.parametrize("call, key, what", [
+    (lambda ns: g.find_dependent_topics("Python Basics", namespace=ns), "dependents", "dependent topics"),
+    (lambda ns: g.find_related_topics("Statistical Regression", namespace=ns), "related", "related topics"),
+    (lambda ns: g.find_learning_resources("Pandas DataFrames", namespace=ns), "resources", "learning resources"),
+])
+def test_the_other_topic_queries_state_that_the_topic_exists_and_keep_their_results(ns, call, key, what):
+    d = call(ns)["data"]
+    assert d["topic_found"] is True and d["topic"]["name"] and what in d["topic_note"] and d["n_results"] == len(d[key]) > 0
+
+
+@needs_db
+def test_the_topic_notes_say_none_were_returned_when_a_list_is_empty(ns):
+    d = g.find_dependent_topics("Python Basics", max_depth=1, namespace=ns)["data"]
+    assert d["topic_found"] is True and "exists in the graph" in d["topic_note"]
+    leaf = g.find_dependent_topics("Attention and Transformers", namespace=ns)["data"]           # nothing depends on it
+    assert leaf["n_results"] == 0 and leaf["topic_found"] is True and "No dependent topics were returned within depth 3" in leaf["topic_note"]
+
+
+@needs_db
+def test_a_topic_that_does_not_exist_is_an_error_without_a_found_flag(ns):
+    r = g.find_prerequisites("Python Basicz", namespace=ns)
+    assert r["status"] == "error" and r["error"].startswith("topic_not_found")
+    assert "Python Basics" in r["data"]["suggestions"] and "topic_found" not in (r["data"] or {})
+
+
+def test_an_unreachable_database_is_neo4j_unavailable_for_the_topic_queries():
+    for fn in (g.find_prerequisites, g.find_dependent_topics, g.find_related_topics, g.find_learning_resources):
+        r = fn("Python Basics", settings=BAD)
+        assert r["status"] == "error" and r["error"].startswith("neo4j_unavailable") and "topic_found" not in (r["data"] or {})

@@ -291,6 +291,8 @@ def graph_relationships(results: list[dict[str, Any]]) -> list[str]:
             continue
         d = rec["result"]["data"] or {}
         topic = (d.get("topic") or {}).get("name", "")
+        if d.get("topic_found") and d.get("n_results") == 0 and d.get("topic_note"):
+            lines.append(str(d["topic_note"]))                # the topic exists; no relationships were returned
         for r in d.get("prerequisites", []):
             lines.append(f"{' -> '.join(r['path'])}   (prerequisite, distance {r['distance']})")
         for r in d.get("dependents", []):

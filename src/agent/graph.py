@@ -199,6 +199,7 @@ class AgentRuntime:
         if not results:
             return None
         asked: list[str] = []
+        kinds: set[str] = set()
         suggestions: list[str] = []
         for r in results:
             res = r["result"]
@@ -212,10 +213,12 @@ class AgentRuntime:
             if not found:
                 return None
             asked.append(str(r["args"].get("name") or "that name"))
+            kinds.add("topic" if err.startswith("topic_not_found") else "subject or course")
             suggestions += found
         names = ", ".join(f"'{n}'" for n in dict.fromkeys(asked))
         close = ", ".join(dict.fromkeys(suggestions))
-        return (f"The knowledge graph has no topic called {names}. The closest names it has are {close}, but they are only "
+        label = next(iter(kinds)) if len(kinds) == 1 else "topic, subject or course"
+        return (f"The knowledge graph has no {label} called {names}. The closest names it has are {close}, but they are only "
                 "similar spellings and may not be what you mean. Which topic should I look up, or how would you describe it?")
 
     # ------------------------------------------------------------------ execute tools

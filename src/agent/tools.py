@@ -143,6 +143,18 @@ def build_tools(cfg: ToolConfig | None = None) -> dict[str, ToolSpec]:
                              "topics it covers, then query individual topics",
                              {"valid_example": {"query_type": "topics_covered", "name": scope.get("name", name)},
                               "scope": scope})
+        if (name and q == "topics_covered" and res["status"] == "error"
+                and str(res["error"]).startswith("scope_not_found")):
+            # The mirror case: `topics_covered` is for subjects and courses. A TOPIC name fails there, but the topic EXISTS.
+            kw = {"namespace": cfg.graph_namespace, "settings": cfg.neo4j_settings}
+            probe = graph_tool.find_prerequisites(name, max_depth=1, **kw)
+            if probe["status"] == "ok":
+                topic = (probe["data"] or {}).get("topic") or {}
+                return error(f"wrong_query_type: {topic.get('name', name)!r} is a topic (it exists in the graph), not a "
+                             "subject or course, so 'topics_covered' does not apply to it; use query_type 'prerequisites', "
+                             "'dependents', 'related' or 'resources' for a topic",
+                             {"valid_example": {"query_type": "prerequisites", "name": topic.get("name", name)},
+                              "topic": topic, "topic_found": True})
         if q == "topics_covered" and name and res["status"] == "ok":
             res = with_prerequisite_edges(res, {"namespace": cfg.graph_namespace, "settings": cfg.neo4j_settings})
         return res
@@ -364,4 +376,7 @@ def summarize_output(tool: str, result: ToolResult) -> dict[str, Any]:
                 out["n_results"] = d.get("n_results", len(d[key]))
         if "node_types" in d and "total_nodes" in d:
             out["total_nodes"] = d["total_nodes"]
+        if d.get("topic_found") and isinstance(d.get("topic"), dict):      # the log must show that the topic WAS found
+            out["topic"] = d["topic"].get("name")
+            out["topic_found"] = True
     return out

@@ -320,3 +320,33 @@ def test_topics_covered_by_a_real_subject_includes_real_prerequisite_edges(real,
     assert d["prerequisite_edges_complete"] is True and edges["Pandas DataFrames"] == ["NumPy Arrays"]
     assert edges["Control Flow"] == ["Python Basics"] and "Python Basics" not in edges     # a root topic has no prerequisites
     assert "Direct prerequisites among them:" in r.response and "Pandas DataFrames requires NumPy Arrays" in r.response
+
+
+@needs_neo4j
+def test_a_topic_without_prerequisites_is_confirmed_through_the_whole_agent(real, tmp_path):
+    """Real Neo4j and real adapters; only the model is scripted. The topic exists and has no prerequisites."""
+    agent, llm = make(real, tmp_path, [call((GRAPH_TOOL, {"query_type": "prerequisites", "name": "Python Basics"})),
+                                       say("Python Basics has no prerequisites in the graph.")])
+    r = agent.ask('Use only the Neo4j knowledge graph. Find the Topic named exactly "Python Basics" and its prerequisites.')
+    d = tool_data(r, GRAPH_TOOL)["data"]
+    assert d["topic"]["name"] == "Python Basics" and d["n_results"] == 0 and d["topic_found"] is True
+    sent = json.loads([m for m in llm.decision_inputs[1] if m.type == "tool"][0].content)          # what the model received
+    assert sent["data"]["topic"]["name"] == "Python Basics" and "exists in the graph" in sent["data"]["topic_note"]
+    assert 'Graph confirmed that the topic "Python Basics" exists' in r.response
+    assert "No prerequisite relationships were returned within depth 3." in r.response
+    assert "does not exist" not in r.response and r.status == st.COMPLETED
+
+
+@needs_neo4j
+def test_a_topic_name_used_with_topics_covered_is_not_reported_missing_by_the_agent(real, tmp_path):
+    """The live failure: topics_covered('Python Basics') used to end in 'The knowledge graph has no topic called Python Basics'."""
+    agent, llm = make(real, tmp_path, [call((GRAPH_TOOL, {"query_type": "topics_covered", "name": "Python Basics"})),
+                                       say("That query type does not fit; trying another."),
+                                       call((GRAPH_TOOL, {"query_type": "prerequisites", "name": "Python Basics"})),
+                                       say("Python Basics exists and has no prerequisites.")])
+    r = agent.ask("Find the topic Python Basics and tell me everything the graph knows about it.")
+    first, second = [t["result"] for t in r.state["tool_results"]]
+    assert first["error"].startswith("wrong_query_type") and "is a topic (it exists in the graph)" in first["error"]
+    assert first["data"]["topic_found"] is True and second["status"] == "ok"
+    assert r.status == st.COMPLETED and r.iterations == 4 and "no topic called" not in r.response
+    assert 'Graph confirmed that the topic "Python Basics" exists' in r.response

@@ -30,6 +30,10 @@ NO_EVIDENCE = ("No tool returned a usable result, so nothing in this answer is b
                "treat it as general information only.")
 WORDING_NOTE = ("Only the Evidence section comes directly from tool results; the rest of the answer is the "
                 "assistant's own wording, and any general advice in it is not a retrieved finding.")
+TOPIC_RELATION_QUERIES = ("prerequisites", "dependents", "related", "resources")
+_DENIES_TOPIC = re.compile(r"(does not exist|doesn't exist|do not exist|not found|no topic (?:named|called)|"
+                           r"is not in the (?:knowledge )?graph|cannot be found|could not find|couldn't find|"
+                           r"is missing from the (?:knowledge )?graph)", re.IGNORECASE)
 _OUT_OF_100 = re.compile(r"(\d{1,3}(?:\.\d+)?)\s*(?:/|out of)\s*100\b", re.IGNORECASE)
 _DOC_NAME = re.compile(r"\b([A-Za-z0-9_\-]+\.(?:md|txt|pdf))\b", re.IGNORECASE)
 
@@ -52,6 +56,17 @@ def _snippet(text: str, limit: int = 220) -> str:
     return text if len(text) <= limit else text[:limit].rsplit(" ", 1)[0] + " ..."
 
 
+def _topic_confirmation(rec: dict[str, Any]) -> str | None:
+    """'The graph confirmed that the topic exists': stated apart from the relationships, so an empty list is never read as
+    a missing topic. Only a result that carries a resolved topic (data.topic) can say it."""
+    d = rec["result"]["data"] or {}
+    topic = d.get("topic")
+    if rec["args"].get("query_type") not in TOPIC_RELATION_QUERIES or not isinstance(topic, dict) or not topic.get("name"):
+        return None
+    extra = ", ".join(str(x) for x in (topic.get("subject"), f"difficulty {topic['difficulty']}" if topic.get("difficulty") is not None else None) if x)
+    return f'Graph confirmed that the topic "{topic["name"]}" exists' + (f" ({extra})." if extra else ".")
+
+
 def _graph_line(rec: dict[str, Any]) -> str | None:
     d = rec["result"]["data"] or {}
     qt = rec["args"].get("query_type")
@@ -59,19 +74,19 @@ def _graph_line(rec: dict[str, Any]) -> str | None:
     if qt == "prerequisites":
         rows = d.get("prerequisites", [])
         body = "; ".join(f"{r['name']} (distance {r['distance']}, path: {' -> '.join(r['path'])})" for r in rows[:5])
-        return f"Graph, prerequisites of {topic}: " + (body or "none found within depth %s" % d.get("max_depth"))
+        return f"Graph, prerequisites of {topic}: " + (body or "No prerequisite relationships were returned within depth %s." % d.get("max_depth"))
     if qt == "dependents":
         rows = d.get("dependents", [])
         body = "; ".join(f"{r['name']} (distance {r['distance']})" for r in rows[:6])
-        return f"Graph, topics that depend on {topic}: " + (body or "none found")
+        return f"Graph, topics that depend on {topic}: " + (body or "No dependent topics were returned within depth %s." % d.get("max_depth"))
     if qt == "related":
         rows = d.get("related", [])
         body = "; ".join(f"{r['name']} [{r['relationship']}]" for r in rows[:6])
-        return f"Graph, topics related to {topic}: " + (body or "none found")
+        return f"Graph, topics related to {topic}: " + (body or "No related topics were returned.")
     if qt == "resources":
         rows = d.get("resources", [])
         body = "; ".join(f"{r['name']} ({r['type']}, {r['level']}, rank {r['rank']})" for r in rows[:5])
-        return f"Graph, resources recommended for {topic}: " + (body or "none found")
+        return f"Graph, resources recommended for {topic}: " + (body or "No learning resources were returned.")
     if qt == "topics_covered":
         sc = d.get("scope", {})
         names = ", ".join(t["name"] for t in d.get("topics", [])[:8])
@@ -104,6 +119,9 @@ def evidence_lines(results: list[dict[str, Any]]) -> list[str]:
                 lines.append(f"Document: {r['source']}{page}{title} (passage {cid}, similarity {r['similarity']}): "
                              f"\"{_snippet(r.get('text'))}\"")
         elif rec["tool"] == GRAPH_TOOL:
+            confirmed = _topic_confirmation(rec)
+            if confirmed and confirmed not in lines:        # say it once per topic, however many queries asked
+                lines.append(confirmed)
             line = _graph_line(rec)
             if line:
                 lines.append(line)
@@ -129,6 +147,14 @@ def unsupported_claims(answer: str, state: AgentState) -> list[str]:
             continue
         out.append(f"The wording mentions a score of {raw} out of 100 that no prediction result contains; "
                    "rely only on the Evidence section for predicted values.")
+    confirmed = {str((r["result"]["data"] or {}).get("topic", {}).get("name") or "") for r in results
+                 if r["tool"] == GRAPH_TOOL and isinstance((r["result"]["data"] or {}).get("topic"), dict)}
+    for name in sorted(n for n in confirmed if n):
+        for sentence in re.split(r"(?<=[.!?])\s+|\n+", answer):
+            if name.lower() in sentence.lower() and _DENIES_TOPIC.search(sentence):
+                out.append(f'The wording says the topic "{name}" does not exist, but the graph confirmed that it exists; an '
+                           "empty list only means that no relationships were returned.")
+                break
     sources = {str(x.get("source", "")).lower() for r in results if r["tool"] == RAG_TOOL
                for x in (r["result"]["data"] or {}).get("results", [])}
     for name in dict.fromkeys(_DOC_NAME.findall(answer)):

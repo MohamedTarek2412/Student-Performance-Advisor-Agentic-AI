@@ -448,6 +448,17 @@ def _topic_context(s: Neo4jSettings, uid: str) -> dict[str, Any]:
     return _read(s, Q_TOPIC_DETAIL, {"uid": uid})[0]
 
 
+def _topic_note(topic: dict[str, Any], what: str, n: int, depth: int | None = None) -> dict[str, Any]:
+    """The topic is resolved BEFORE the relationship query runs, so a result that carries `topic` always means the topic
+    exists. `n_results` counts relationships (`what`), never topics; an empty list means "none returned", not "no such
+    topic" (that case is the `topic_not_found` error). These two keys say so in words for the model, the log and the UI."""
+    where = f" within depth {depth}" if depth else ""
+    name = topic.get("name")
+    text = (f"The topic '{name}' exists in the graph. No {what} were returned{where}." if n == 0
+            else f"The topic '{name}' exists in the graph; {n} {what} returned{where}.")
+    return {"topic_found": True, "topic_note": text}
+
+
 def _traverse(query: str, topic: Any, max_depth: Any, namespace: str | None, settings: Neo4jSettings | None,
               key: str) -> ToolResult:
     text = _text(topic, "topic")
@@ -459,7 +470,9 @@ def _traverse(query: str, topic: Any, max_depth: Any, namespace: str | None, set
     for r in rows:
         r["direct"] = r["distance"] == 1
     logger.info("%s topic=%r depth=%d -> %d topics", key, node["name"], depth, len(rows))
-    return ok({"topic": _topic_context(s, node["uid"]), "max_depth": depth, "n_results": len(rows), key: rows})
+    ctx = _topic_context(s, node["uid"])
+    what = {"prerequisites": "prerequisite relationships", "dependents": "dependent topics"}.get(key, key)
+    return ok({"topic": ctx, "max_depth": depth, "n_results": len(rows), key: rows, **_topic_note(ctx, what, len(rows), depth)})
 
 
 @tool
@@ -493,7 +506,8 @@ def find_related_topics(topic: str, limit: int = 10, include_same_subject: bool 
         rows += [r for r in _read(s, Q_SAME_SUBJECT, {"uid": node["uid"], "limit": lim}) if r["id"] not in seen]
         rows = rows[:lim]
     logger.info("related topic=%r -> %d", node["name"], len(rows))
-    return ok({"topic": _topic_context(s, node["uid"]), "n_results": len(rows), "related": rows})
+    ctx = _topic_context(s, node["uid"])
+    return ok({"topic": ctx, "n_results": len(rows), "related": rows, **_topic_note(ctx, "related topics", len(rows))})
 
 
 @tool
@@ -509,8 +523,9 @@ def find_learning_resources(topic: str, level: str | None = None, resource_type:
     node = _resolve(s, "Topic", text, ns)
     rows = _read(s, Q_RESOURCES, {"uid": node["uid"], "level": lvl, "rtype": rtype, "limit": lim})
     logger.info("resources topic=%r level=%s type=%s -> %d", node["name"], lvl, rtype, len(rows))
-    return ok({"topic": _topic_context(s, node["uid"]), "filters": {"level": lvl, "resource_type": rtype},
-               "n_results": len(rows), "resources": rows,
+    ctx = _topic_context(s, node["uid"])
+    return ok({"topic": ctx, "filters": {"level": lvl, "resource_type": rtype},
+               "n_results": len(rows), "resources": rows, **_topic_note(ctx, "learning resources", len(rows)),
                "note": "Sample placeholder resources for demonstration."})
 
 

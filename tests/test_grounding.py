@@ -63,7 +63,8 @@ def test_a_failed_call_next_to_a_successful_one_contributes_nothing():
     results = [rec(GRAPH_TOOL, error("invalid_arguments: missing required ['query_type']")), rec(GRAPH_TOOL, graph_ok(),
                {"query_type": "prerequisites", "name": "Machine Learning Concepts"}, 2)]
     lines = evidence_lines(results)
-    assert len(lines) == 1 and "NumPy Arrays" in lines[0] and "invalid_arguments" not in lines[0]
+    assert len(lines) == 2 and 'Graph confirmed that the topic "Machine Learning Concepts" exists' in lines[0]   # the topic was resolved
+    assert "NumPy Arrays" in lines[1] and not any("invalid_arguments" in x for x in lines)
 
 
 # ---------------------------------------------------------------- missing and mixed evidence
